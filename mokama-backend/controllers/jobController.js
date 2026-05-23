@@ -799,3 +799,65 @@ exports.searchWorkers = async (req, res) => {
     res.json({ success: true, workers, total, page: parseInt(page), pages: Math.ceil(total / limit) });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EMPLOYER: Cancel / Delete Job  [OPEN or REQUEST_SENT only]
+// PATCH /jobs/:jobId/cancel
+// ─────────────────────────────────────────────────────────────────────────────
+exports.cancelJob = async (req, res) => {
+  try {
+    const job = await Job.findById(req.params.jobId);
+    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
+    if (job.employer.toString() !== req.user._id.toString())
+      return res.status(403).json({ success: false, message: 'Not your job' });
+
+    const cancellable = ['OPEN', 'REQUEST_SENT', 'EXPIRED'];
+    if (!cancellable.includes(job.status))
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete a job with status: ${job.status}. Only OPEN or REQUEST_SENT jobs can be deleted.`,
+      });
+
+    job.status    = 'CANCELLED';
+    job.adminNote = (job.adminNote || '') + `\n[CANCELLED BY EMPLOYER] ${new Date().toISOString()}`;
+    await job.save();
+
+    // Decrement employer active job count
+    await Employer.findByIdAndUpdate(req.user._id, { $inc: { activeJobs: -1 } });
+
+    // If request was already sent to a worker, notify them it was cancelled
+    if (job.status === 'REQUEST_SENT' && job.worker) {
+      await JobRequest.updateMany(
+        { job: job._id, status: 'PENDING' },
+        { status: 'EXPIRED' }
+      );
+      const io = req.app.get('io');
+      if (io) {
+        const { emitToUser } = require('../socket/socketHandler');
+        emitToUser(io, job.worker, 'jobCancelled', {
+          jobId: job._id, jobTitle: job.title,
+          message: 'The employer cancelled this job.',
+        });
+      }
+    }
+
+    res.json({ success: true, message: 'Job deleted successfully' });
+  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EMPLOYER: Get single job detail
+// GET /jobs/:jobId/detail
+// ─────────────────────────────────────────────────────────────────────────────
+exports.getJobDetail = async (req, res) => {
+  try {
+    const job = await Job.findById(req.params.jobId)
+      .populate('worker',   'name mobile honourScore workerTypeName')
+      .populate('employer', 'name mobile');
+    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
+    if (job.employer._id.toString() !== req.user._id.toString())
+      return res.status(403).json({ success: false, message: 'Not your job' });
+
+    res.json({ success: true, job });
+  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+};

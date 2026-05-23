@@ -7,18 +7,19 @@ import toast from 'react-hot-toast'
 import {
   LayoutDashboard, PlusCircle, Users, Briefcase, Clock,
   User, Bell, CheckCircle, MapPin, IndianRupee, Calendar,
-  Search, Star, RefreshCw, Loader, ChevronRight, AlertCircle, Shield
+  Search, Star, RefreshCw, Loader, ChevronRight, AlertCircle,
+  Trash2, Eye, X, FileText, Shield
 } from 'lucide-react'
 import { formatDate, timeAgo } from '../../utils/honour'
 import StatusBanner from '../../components/StatusBanner'
 import ProfileCompleteness from '../../components/ProfileCompleteness'
 import useSocket from '../../socket/useSocket'
+import CreateJob          from './CreateJob'
+import DisputeCenter      from './DisputeCenter'
 import CountdownTimer     from '../../components/CountdownTimer'
 import PendingActionBanner from '../../components/PendingActionBanner'
 import JobTimeline        from '../../components/JobTimeline'
 import RestrictionBanner  from '../../components/RestrictionBanner'
-import DisputeCenter      from './DisputeCenter'
-import CreateJob from './CreateJob'
 
 const NAV = [
   { href: '/employer/dashboard', label: 'Dashboard', icon: <LayoutDashboard size={16} /> },
@@ -231,17 +232,146 @@ function FindWorkers() {
   )
 }
 
+/* ─── Job Detail Modal ─── */
+function JobDetailModal({ job, onClose }) {
+  if (!job) return null
+  const isPerHour = job.jobType === 'per_hour'
+  const wageLabel = isPerHour ? `₹${job.wage}/hr` : `₹${job.wage}/day`
+
+  const Field = ({ label, value }) => value ? (
+    <div>
+      <div className="text-[10px] text-[#444] font-semibold uppercase tracking-widest mb-1">{label}</div>
+      <div className="text-sm text-white capitalize">{value}</div>
+    </div>
+  ) : null
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-black/75 backdrop-blur-sm" onClick={onClose} />
+      <div className="relative w-full max-w-lg bg-[#111] border border-[#222] rounded-2xl shadow-2xl animate-scale-in overflow-y-auto max-h-[90vh]">
+        <div className="p-5">
+
+          {/* Header */}
+          <div className="flex items-start justify-between gap-3 mb-5">
+            <div>
+              <div className="flex items-center gap-2 flex-wrap mb-1">
+                <h3 className="font-bold text-white text-lg">{job.title}</h3>
+                <StatusBadge status={job.status} />
+                {isPerHour
+                  ? <span className="text-xs px-2 py-0.5 rounded-full bg-violet-500/10 text-violet-400 border border-violet-500/20 font-semibold">⏱ Hourly</span>
+                  : <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-semibold">📅 Per Day</span>
+                }
+                {job.urgency === 'urgent' && (
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-[#ff2400]/10 text-[#ff2400] border border-[#ff2400]/20 font-semibold">🚨 Urgent</span>
+                )}
+              </div>
+              <div className="text-xs text-[#555]">Posted {formatDate(job.createdAt)}</div>
+            </div>
+            <button onClick={onClose} className="text-[#444] hover:text-white transition-colors shrink-0 mt-1">
+              <X size={18} />
+            </button>
+          </div>
+
+          {/* Pay highlight */}
+          <div className="flex items-center gap-2 px-4 py-3 rounded-xl bg-[#ff2400]/8 border border-[#ff2400]/20 mb-4">
+            <IndianRupee size={16} className="text-[#ff2400] shrink-0" />
+            <span className="text-lg font-extrabold text-[#ff2400]">{wageLabel}</span>
+            <span className="text-xs text-[#555] ml-1">· via {job.paymentMode?.toUpperCase() || 'Cash'}</span>
+          </div>
+
+          {/* Location */}
+          <div className="rounded-xl border border-[#1e1e1e] bg-[#0a0a0a] overflow-hidden mb-3">
+            <div className="px-4 py-2.5 border-b border-[#1e1e1e] flex items-center gap-2">
+              <MapPin size={13} className="text-[#ff2400]" />
+              <span className="text-xs font-bold text-white">Location</span>
+            </div>
+            <div className="p-4 grid grid-cols-2 gap-3">
+              <Field label="Address" value={job.address} />
+              <Field label="Landmark" value={job.landmark} />
+              <Field label="State" value={job.state} />
+              <Field label="District" value={job.district} />
+              <Field label="Block" value={job.block} />
+              <Field label="Pincode" value={job.pincode} />
+            </div>
+          </div>
+
+          {/* Schedule */}
+          <div className="rounded-xl border border-[#1e1e1e] bg-[#0a0a0a] overflow-hidden mb-3">
+            <div className="px-4 py-2.5 border-b border-[#1e1e1e] flex items-center gap-2">
+              <Calendar size={13} className="text-[#ff2400]" />
+              <span className="text-xs font-bold text-white">Schedule</span>
+            </div>
+            <div className="p-4 grid grid-cols-2 gap-3">
+              <Field label="Start Date" value={formatDate(job.startDate)} />
+              {!isPerHour && (
+                <>
+                  <Field label="Duration" value={`${job.numberOfDays} day${job.numberOfDays > 1 ? 's' : ''}`} />
+                  <Field label="End Date" value={job.endDate ? formatDate(job.endDate) : '—'} />
+                  <Field label="Report Time" value={job.reportTime} />
+                  <Field label="Work Shift" value={job.workShift?.replace(/_/g, ' ')} />
+                  {job.workingDays?.length > 0 && (
+                    <div className="col-span-2">
+                      <div className="text-[10px] text-[#444] font-semibold uppercase tracking-widest mb-1.5">Working Days</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {job.workingDays.map(d => (
+                          <span key={d} className="text-xs px-2 py-0.5 rounded-lg bg-[#1a1a1a] border border-[#222] text-[#888]">{d}</span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <Field label="Break" value={job.breakIncluded ? '1 hour break included' : 'No break'} />
+                </>
+              )}
+              {isPerHour && (
+                <>
+                  <Field label="Arrival Time" value={job.arrivalTime} />
+                  <Field label="Est. Duration" value={`${job.estimatedHours} hr${job.estimatedHours !== 1 ? 's' : ''}`} />
+                  <Field label="Flexibility" value={job.flexibility} />
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Requirements */}
+          <div className="rounded-xl border border-[#1e1e1e] bg-[#0a0a0a] overflow-hidden mb-3">
+            <div className="px-4 py-2.5 border-b border-[#1e1e1e] flex items-center gap-2">
+              <FileText size={13} className="text-[#ff2400]" />
+              <span className="text-xs font-bold text-white">Requirements</span>
+            </div>
+            <div className="p-4 grid grid-cols-2 gap-3">
+              <Field label="Worker Type" value={job.workerTypeName} />
+              <Field label="Workers Needed" value={String(job.workersNeeded || 1)} />
+              <Field label="Experience" value={job.experienceRequired?.replace(/-/g, ' ')} />
+              <Field label="Gender Preference" value={job.genderPreference} />
+            </div>
+            {job.description && (
+              <div className="px-4 pb-4">
+                <div className="text-[10px] text-[#444] font-semibold uppercase tracking-widest mb-1">Description</div>
+                <div className="text-sm text-[#888] leading-relaxed">{job.description}</div>
+              </div>
+            )}
+          </div>
+
+          <button onClick={onClose} className="btn-ghost w-full justify-center mt-1">Close</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /* ─── Active Jobs ─── */
 function ActiveJobs() {
-  const [jobs,   setJobs]   = useState([])
-  const [loading,setLoading]= useState(true)
-  const [acting, setActing] = useState(null)
+  const [jobs,       setJobs]       = useState([])
+  const [loading,    setLoading]    = useState(true)
+  const [acting,     setActing]     = useState(null)
+  const [detailJob,  setDetailJob]  = useState(null)   // job to show details
+  const [deleteJob,  setDeleteJob]  = useState(null)   // job pending delete confirm
 
   const load = useCallback(async () => {
     try {
       const res = await api.get('/jobs/employer')
       const active = (res.data.jobs || []).filter(j =>
-        !['COMPLETED','CANCELLED','EXPIRED'].includes(j.status)
+        !['COMPLETED', 'CANCELLED', 'EXPIRED'].includes(j.status)
       )
       setJobs(active)
     } catch { toast.error('Failed to load') }
@@ -265,6 +395,18 @@ function ActiveJobs() {
       toast.success(msg); load()
     } catch (err) { toast.error(err.response?.data?.message || 'Action failed') }
     finally { setActing(null) }
+  }
+
+  const confirmDelete = async () => {
+    if (!deleteJob) return
+    setActing(deleteJob._id + 'cancel')
+    try {
+      await api.patch(`/jobs/${deleteJob._id}/cancel`)
+      toast.success(`"${deleteJob.title}" deleted`)
+      setDeleteJob(null); load()
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to delete job')
+    } finally { setActing(null) }
   }
 
   const wageLabel = (job) => job.jobType === 'per_hour' ? `₹${job.wage}/hr` : `₹${job.wage}/day`
@@ -298,9 +440,6 @@ function ActiveJobs() {
                     )}
                     {job.urgency === 'urgent' && (
                       <span className="text-xs px-2 py-0.5 rounded-full bg-[#ff2400]/10 text-[#ff2400] border border-[#ff2400]/20 font-semibold">🚨 Urgent</span>
-                    )}
-                    {job.attendanceStatus === 'SUSPICIOUS' && (
-                      <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/20 font-semibold">⚠️ Arrival Flagged</span>
                     )}
                   </div>
                   <div className="text-sm text-[#6b6b6b] space-y-1">
@@ -338,7 +477,6 @@ function ActiveJobs() {
                         ${log.dayStatus === 'paid'        ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20' :
                           log.dayStatus === 'completed'   ? 'bg-[#ff2400]/15 text-[#ff2400] border border-[#ff2400]/20' :
                           log.dayStatus === 'in_progress' ? 'bg-violet-500/15 text-violet-400 border border-violet-500/20' :
-                          log.dayStatus === 'suspicious'  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/20' :
                           log.dayStatus === 'absent'      ? 'bg-red-500/15 text-red-400 border border-red-500/20' :
                           'bg-[#1a1a1a] text-[#333] border border-[#222]'}`}>
                         {i + 1}
@@ -363,6 +501,40 @@ function ActiveJobs() {
 
               {/* Action buttons */}
               <div className="flex flex-wrap gap-2 pt-3 border-t border-[#2a2a2a]">
+
+                {/* ── OPEN: Details + Delete ── */}
+                {job.status === 'OPEN' && (
+                  <>
+                    <button
+                      onClick={() => setDetailJob(job)}
+                      className="btn-secondary text-xs py-2 gap-1.5">
+                      <Eye size={13} /> View Details
+                    </button>
+                    <button
+                      onClick={() => setDeleteJob(job)}
+                      className="text-xs py-2 px-4 rounded-xl border border-red-500/25 text-red-400
+                                 hover:bg-red-500/8 transition-all flex items-center gap-1.5"
+                      disabled={!!acting}>
+                      <Trash2 size={13} /> Delete Job
+                    </button>
+                    <div className="flex-1" />
+                    <div className="text-xs text-[#3a3a3a] flex items-center gap-1.5 self-center">
+                      <span>No worker found yet</span>
+                    </div>
+                  </>
+                )}
+
+                {/* ── REQUEST_SENT: Details + Cancel request ── */}
+                {job.status === 'REQUEST_SENT' && (
+                  <>
+                    <button onClick={() => setDetailJob(job)} className="btn-secondary text-xs py-2 gap-1.5">
+                      <Eye size={13} /> View Details
+                    </button>
+                    <div className="text-xs text-amber-400/70 flex items-center gap-1.5 ml-1">
+                      <span>⏳ Waiting for worker response</span>
+                    </div>
+                  </>
+                )}
 
                 {job.status === 'ACCEPTED' && (
                   <button onClick={() => action(job._id, 'confirm-booking', 'Booking confirmed!')}
@@ -431,6 +603,50 @@ OK to release payment.`))
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {/* ── Job Detail Modal ── */}
+      {detailJob && <JobDetailModal job={detailJob} onClose={() => setDetailJob(null)} />}
+
+      {/* ── Delete Confirmation Modal ── */}
+      {deleteJob && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-black/75 backdrop-blur-sm" onClick={() => setDeleteJob(null)} />
+          <div className="relative w-full max-w-sm bg-[#111] border border-[#222] rounded-2xl p-6 shadow-2xl animate-scale-in">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 rounded-xl bg-red-500/10 border border-red-500/20 flex items-center justify-center shrink-0">
+                <Trash2 size={18} className="text-red-400" />
+              </div>
+              <div>
+                <h3 className="font-bold text-white">Delete Job?</h3>
+                <p className="text-xs text-[#555] mt-0.5">This cannot be undone</p>
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-[#0a0a0a] border border-[#1a1a1a] mb-5">
+              <div className="text-sm font-semibold text-white">{deleteJob.title}</div>
+              <div className="text-xs text-[#555] mt-0.5">
+                {deleteJob.jobType === 'per_hour' ? `₹${deleteJob.wage}/hr` : `₹${deleteJob.wage}/day`}
+                {' · '}{deleteJob.address}
+              </div>
+            </div>
+            <div className="flex gap-3">
+              <button className="btn-ghost flex-1 justify-center" onClick={() => setDeleteJob(null)}>
+                Cancel
+              </button>
+              <button
+                className="flex-1 py-2.5 px-4 rounded-xl bg-red-500/10 border border-red-500/30
+                           text-red-400 text-sm font-semibold hover:bg-red-500/20 transition-all
+                           flex items-center justify-center gap-2"
+                onClick={confirmDelete}
+                disabled={!!acting}>
+                {acting === deleteJob._id + 'cancel'
+                  ? <Loader size={14} className="animate-spin" />
+                  : <Trash2 size={14} />}
+                Yes, Delete
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -800,7 +1016,7 @@ export default function EmployerDashboard() {
         <Route path="history" element={<JobHistory />} />
         <Route path="profile" element={<EmployerProfile />} />
         <Route path="notifications" element={<Notifications />} />
-        <Route path="disputes" element={<DisputeCenter />} />
+        <Route path="disputes"      element={<DisputeCenter />} />
       </Routes>
     </DashboardLayout>
   )

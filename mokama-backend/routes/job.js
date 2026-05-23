@@ -17,9 +17,9 @@ const {
   // Queries
   getWorkerJobs, getWorkerRequests,
   getEmployerJobs, searchWorkers,
+  cancelJob, getJobDetail,
 } = require('../controllers/jobController');
 
-// const { getRestrictionStatus } = require('../middlewares/checkRestrictions')
 const { protect, requireRole } = require('../middlewares/auth');
 const checkApproval            = require('../middlewares/checkApproval');
 
@@ -58,6 +58,11 @@ router.get('/employer',         protect, requireRole('employer'), getEmployerJob
 router.get('/worker',           protect, requireRole('worker'),   getWorkerJobs);
 router.get('/worker/requests',  protect, requireRole('worker'),   getWorkerRequests);
 router.get('/search-workers',   protect, requireRole('employer'), checkApproval, searchWorkers);
-// router.get('/restrictions/status', protect, getRestrictionStatus)
+
+// ── Employer: cancel/delete an OPEN job ──────────────────────────────────────
+router.patch('/:jobId/cancel',        protect, requireRole('employer'), cancelJob);
+
+// ── Employer: get single job full detail ─────────────────────────────────────
+router.get('/:jobId/detail',          protect, requireRole('employer'), getJobDetail);
 
 module.exports = router;
