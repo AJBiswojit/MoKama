@@ -15,6 +15,13 @@ const otpLimiter = rateLimit({
   message: { success: false, message: 'Too many OTP requests. Please wait 15 minutes.' }
 });
 
+// Admin login rate limit — 5 per 15 minutes
+const adminLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: { success: false, message: 'Too many admin login attempts. Please wait 15 minutes.' }
+});
+
 // ── Worker ──
 router.post('/worker/register',      otpLimiter, workerRegister);
 router.post('/worker/verify-otp',    workerVerifyOTP);
@@ -28,7 +35,7 @@ router.post('/employer/login',        otpLimiter, employerLogin);
 router.post('/employer/login/verify', employerLoginVerify);
 
 // ── Admin ──
-router.post('/admin/login', adminLogin);
+router.post('/admin/login', adminLoginLimiter, adminLogin);
 
 // ── Shared ──
 router.get('/categories', getCategories);

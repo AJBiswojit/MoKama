@@ -2,10 +2,15 @@ require('dotenv').config();
 
 // ─── Env validation — fail fast before anything loads ───
 const REQUIRED_ENV = [
+  'NODE_ENV',
   'MONGO_URI',
   'JWT_SECRET',
+  'JWT_REFRESH_SECRET',
+  'FRONTEND_URL',
   'EMAIL_USER',
   'BREVO_API_KEY',
+  'ADMIN_EMAIL',
+  'ADMIN_PASSWORD',
 ];
 const missing = REQUIRED_ENV.filter(k => !process.env[k]);
 if (missing.length) {
