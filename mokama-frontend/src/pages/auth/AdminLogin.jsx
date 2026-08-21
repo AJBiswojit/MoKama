@@ -17,7 +17,7 @@ export default function AdminLogin() {
     setLoading(true)
     try {
       const res = await api.post('/auth/admin/login', form)
-      login(res.data.token, { ...res.data.user, role: 'admin' })
+      login(res.data.token, { ...res.data.user, role: 'admin' }, res.data.refreshToken)
       toast.success('Admin login successful')
       navigate('/admin/dashboard')
     } catch (err) { toast.error(err.response?.data?.message || 'Login failed') }

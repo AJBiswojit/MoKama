@@ -1,4 +1,5 @@
 const https = require('https');
+const crypto = require('crypto');
 
 // Brevo HTTP API — port 443, never blocked on any platform
 const brevoSend = (to, subject, html) => {
@@ -42,8 +43,10 @@ const brevoSend = (to, subject, html) => {
 };
 
 // ── Generate 6-digit OTP ──
+// crypto.randomInt gives uniform, cryptographically secure randomness
+// (audit A4 — Math.random() was predictable given enough samples).
 const generateEmailOTP = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return crypto.randomInt(100000, 1000000).toString();
 };
 
 // ── Send OTP email ──

@@ -19,6 +19,19 @@ const JOB_STATUS = {
   EXPIRED:           'EXPIRED',
 };
 
+// Statuses that mean "a worker is assigned and the job is not finished yet".
+// Used by dashboard widgets, the worker availability toggle and admin stats.
+// The legacy aliases WORKING / ACTIVE are intentionally NOT included — the
+// current lifecycle never produces them (audit §4.16 / §4.23 / §11.6).
+const ACTIVE_JOB_STATUSES = [
+  JOB_STATUS.ACCEPTED,
+  JOB_STATUS.BOOKING_CONFIRMED,
+  JOB_STATUS.ARRIVED,
+  JOB_STATUS.WORK_IN_PROGRESS,
+  JOB_STATUS.WORK_DONE,
+  JOB_STATUS.PAYMENT_PENDING,
+];
+
 // ─── Per-day daily log entry ──────────────────────────────────────────────────
 const dayLogSchema = new mongoose.Schema({
   date:               { type: Date, required: true },
@@ -228,6 +241,13 @@ const jobSchema = new mongoose.Schema({
   paymentConfirmedByEmployer: { type: Boolean, default: false },
   paymentConfirmedByWorker:   { type: Boolean, default: false },
 
+  // ── Payment-delay penalty marker (cron/jobExpiry.js) ─────────────────────
+  // Set once when the hourly payment-delay penalty (-4 honour) has been applied
+  // for this job, making that penalty idempotent across cron executions
+  // (audit §4.26 / C12). A job enters PAYMENT_PENDING at most once, so one
+  // marker == one penalty per qualifying event.
+  paymentDelayPenalisedAt: { type: Date, default: null },
+
   // ── Timeline (audit trail for UX — shows users why automation happened) ──
   timeline: [{
     event:     { type: String },
@@ -292,3 +312,4 @@ jobSchema.statics.JOB_STATUS = JOB_STATUS;
 // ─── Exports ──────────────────────────────────────────────────────────────────
 module.exports = mongoose.model('Job', jobSchema);
 module.exports.JOB_STATUS = JOB_STATUS;
+module.exports.ACTIVE_JOB_STATUSES = ACTIVE_JOB_STATUSES;

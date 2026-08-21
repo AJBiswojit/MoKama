@@ -2,7 +2,7 @@ const Worker  = require('../models/Worker');
 const Employer = require('../models/Employer');
 const Admin   = require('../models/Admin');
 const { WorkerType, EmployerCategory } = require('../models/Category');
-const { generateToken, generateTokens } = require('../utils/jwt');
+const { generateTokens } = require('../utils/jwt');
 const { generateEmailOTP, sendEmailOTP } = require('../utils/emailOtp');
 const otpCache = require('../utils/otpCache');
 
@@ -386,8 +386,18 @@ exports.adminLogin = async (req, res) => {
     const isMatch = await admin.comparePassword(password);
     if (!isMatch)
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
-    const token = generateToken({ id: admin._id, role: 'admin' });
-    res.json({ success: true, token, user: { _id: admin._id, name: admin.name, email: admin.email, role: 'admin' } });
+    // Issue access + refresh tokens (audit A6): admins previously received only
+    // a 15-minute access token and were silently logged out when it expired.
+    // The response keeps the existing `token` field and adds `refreshToken`,
+    // matching the worker/employer login shape; POST /auth/refresh already
+    // supports the admin role.
+    const { accessToken, refreshToken } = generateTokens({ id: admin._id, role: 'admin' });
+    res.json({
+      success: true,
+      token: accessToken,
+      refreshToken,
+      user: { _id: admin._id, name: admin.name, email: admin.email, role: 'admin' },
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
