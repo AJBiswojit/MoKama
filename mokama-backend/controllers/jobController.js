@@ -103,7 +103,7 @@ async function triggerJobMatching(job) {
           View Jobs
         </a>
       </div>`
-    );
+    ).catch(err => console.error('Job matching email failed:', err.message));
   }
 }
 
@@ -245,7 +245,7 @@ exports.sendJobRequest = async (req, res) => {
           View & Respond Now
         </a>
       </div>`
-    );
+    ).catch(err => console.error('Job request email failed:', err.message));
 
     res.json({ success: true, message: 'Job request sent', jobRequest, expiresAt });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
