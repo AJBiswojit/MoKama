@@ -23,12 +23,27 @@ const updateHonourScore = async (userId, userType, event, source = 'system') => 
   if (!eventData || eventData.change === 0) return;
 
   const Model = userType === 'worker' ? Worker : Employer;
-  const user  = await Model.findById(userId);
-  if (!user) return;
 
-  const oldScore = user.honourScore;
-  user.honourScore = Math.max(0, Math.min(100, oldScore + eventData.change));
-  await user.save();
+  // Atomic update — a single server-side operation adds the change and clamps
+  // the result to [0, 100]. Two concurrent events can no longer read the same
+  // base score and overwrite each other (audit §4.17 lost-update race).
+  // $ifNull keeps the schema default (50) for legacy docs missing the field.
+  const updated = await Model.findOneAndUpdate(
+    { _id: userId },
+    [
+      {
+        $set: {
+          honourScore: {
+            $max: [0, { $min: [100, { $add: [{ $ifNull: ['$honourScore', 50] }, eventData.change] }] }],
+          },
+        },
+      },
+    ],
+    { new: true, projection: { honourScore: 1 } }
+  );
+  if (!updated) return;
+
+  const newScore = updated.honourScore;
 
   // Log the change — fire and forget, never block main flow
   HonourLog.create({
@@ -36,11 +51,11 @@ const updateHonourScore = async (userId, userType, event, source = 'system') => 
     userType,
     change:   eventData.change,
     reason:   eventData.reason,
-    newScore: user.honourScore,
+    newScore,
     source,
   }).catch(err => console.error('HonourLog create error:', err.message));
 
-  return { newScore: user.honourScore, change: eventData.change };
+  return { newScore, change: eventData.change };
 };
 
 const getHonourLabel = (score) => {

@@ -2,11 +2,12 @@ const Worker  = require('../models/Worker');
 const Employer = require('../models/Employer');
 const Admin   = require('../models/Admin');
 const Job     = require('../models/Job');
-const { JOB_STATUS } = require('../models/Job');
+const { JOB_STATUS, ACTIVE_JOB_STATUSES } = require('../models/Job');
 const { updateHonourScore } = require('../utils/honour');
 const HonourLog  = require('../models/HonourLog');
 const { logAdminAction } = require('../utils/adminLog');
 const { sendEmail } = require('../utils/emailOtp');
+const escapeRegExp = require('../utils/escapeRegExp');
 
 const SAFE_SELECT = '-emailOtp -emailOtpExpiry';
 
@@ -28,7 +29,7 @@ exports.getDashboardStats = async (req, res) => {
       Employer.countDocuments({ isVerified: true, isDeleted: { $ne: true } }),
       Job.countDocuments(),
       Job.countDocuments({ status: JOB_STATUS.COMPLETED }),
-      Job.countDocuments({ status: { $in: [JOB_STATUS.WORKING, JOB_STATUS.ACCEPTED] } }),
+      Job.countDocuments({ status: { $in: ACTIVE_JOB_STATUSES } }),
       Worker.countDocuments({ isDeleted: true }),
       Employer.countDocuments({ isDeleted: true }),
     ]);
@@ -45,11 +46,15 @@ exports.getAllWorkers = async (req, res) => {
     const { page = 1, limit = 20, search } = req.query;
     // Exclude deleted users from main list
     const query = { isDeleted: { $ne: true } };
-    if (search) query.$or = [
-      { name: { $regex: search, $options: 'i' } },
-      { mobile: { $regex: search, $options: 'i' } },
-      { email: { $regex: search, $options: 'i' } },
-    ];
+    if (search) {
+      // Escape user input before regex construction (audit S7 — ReDoS)
+      const pattern = escapeRegExp(search);
+      query.$or = [
+        { name: { $regex: pattern, $options: 'i' } },
+        { mobile: { $regex: pattern, $options: 'i' } },
+        { email: { $regex: pattern, $options: 'i' } },
+      ];
+    }
     const [workers, total] = await Promise.all([
       Worker.find(query)
         .select(SAFE_SELECT)
@@ -75,11 +80,15 @@ exports.getAllEmployers = async (req, res) => {
   try {
     const { page = 1, limit = 20, search } = req.query;
     const query = { isDeleted: { $ne: true } };
-    if (search) query.$or = [
-      { name: { $regex: search, $options: 'i' } },
-      { mobile: { $regex: search, $options: 'i' } },
-      { email: { $regex: search, $options: 'i' } },
-    ];
+    if (search) {
+      // Escape user input before regex construction (audit S7 — ReDoS)
+      const pattern = escapeRegExp(search);
+      query.$or = [
+        { name: { $regex: pattern, $options: 'i' } },
+        { mobile: { $regex: pattern, $options: 'i' } },
+        { email: { $regex: pattern, $options: 'i' } },
+      ];
+    }
     const [employers, total] = await Promise.all([
       Employer.find(query)
         .select(SAFE_SELECT)

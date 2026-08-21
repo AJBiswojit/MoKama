@@ -7,6 +7,8 @@ const { updateHonourScore } = require('../utils/honour');
 const { NOTIFICATIONS }     = require('../services/notificationService');
 const { sendEmail }         = require('../utils/emailOtp');
 const { emitToUser }        = require('../socket/socketHandler');
+const escapeRegExp          = require('../utils/escapeRegExp');
+const { POLICIES }          = require('../utils/lifecyclePolicies');
 
 const getIo = (req) => req.app.get('io');
 
@@ -216,8 +218,31 @@ exports.sendJobRequest = async (req, res) => {
     const expiryMins = parseInt(process.env.JOB_REQUEST_EXPIRY_MINUTES) || 10;
     const expiresAt  = new Date(Date.now() + expiryMins * 60 * 1000);
 
-    const jobRequest = await JobRequest.create({ job: jobId, worker: workerId, employer: req.user._id, expiresAt });
-    job.status = JOB_STATUS.REQUEST_SENT; job.worker = workerId; await job.save();
+    // Atomic claim (audit §11.1): the update only succeeds if the job is STILL
+    // OPEN at the moment the database writes. Two concurrent send-request calls
+    // can no longer both pass the OPEN check and double-book the job — the
+    // loser gets a null result here and an error response.
+    const claimedJob = await Job.findOneAndUpdate(
+      { _id: job._id, status: JOB_STATUS.OPEN },
+      { $set: { status: JOB_STATUS.REQUEST_SENT, worker: workerId } },
+      { new: true }
+    );
+    if (!claimedJob)
+      return res.status(400).json({ success: false, message: 'Job is not open' });
+
+    // Create the request only after the job is claimed, so a losing concurrent
+    // call never leaves an orphaned request behind.
+    let jobRequest;
+    try {
+      jobRequest = await JobRequest.create({ job: jobId, worker: workerId, employer: req.user._id, expiresAt });
+    } catch (err) {
+      // Compensate — release the claim so the Job stays consistent with its requests
+      await Job.findOneAndUpdate(
+        { _id: job._id, status: JOB_STATUS.REQUEST_SENT, worker: workerId },
+        { $set: { status: JOB_STATUS.OPEN, worker: null } }
+      );
+      throw err;
+    }
 
     await NOTIFICATIONS.jobRequestSent(workerId, jobId, job.title);
     emitToUser(getIo(req), workerId, 'requestReceived', {
@@ -265,12 +290,44 @@ exports.acceptJob = async (req, res) => {
     if (new Date() > jobRequest.expiresAt)
       return res.status(400).json({ success: false, message: 'Request expired' });
 
-    jobRequest.status = 'ACCEPTED'; await jobRequest.save();
-    const job = await Job.findByIdAndUpdate(
-      jobRequest.job._id,
-      { status: JOB_STATUS.ACCEPTED, worker: req.user._id },
+    // Atomic claim (audit §11.1 / §11.2): the update only succeeds if, at the
+    // moment of the write, the job is still in REQUEST_SENT for THIS worker.
+    // This is what makes acceptance concurrency-safe and guarantees a CANCELLED
+    // (or otherwise progressed/reassigned) job can never be resurrected.
+    const job = await Job.findOneAndUpdate(
+      {
+        _id: jobRequest.job._id,
+        status: JOB_STATUS.REQUEST_SENT,
+        worker: req.user._id,
+      },
+      { $set: { status: JOB_STATUS.ACCEPTED, worker: req.user._id } },
       { new: true }
     );
+    if (!job) {
+      const currentJob = await Job.findById(jobRequest.job._id).select('status');
+      const message = currentJob?.status === JOB_STATUS.CANCELLED
+        ? 'This job has been cancelled and can no longer be accepted'
+        : 'Job is no longer available for acceptance';
+      return res.status(400).json({ success: false, message });
+    }
+
+    // Mark the request ACCEPTED only if it is still PENDING, so two concurrent
+    // accepts of the same request cannot both succeed.
+    const acceptedRequest = await JobRequest.findOneAndUpdate(
+      { _id: jobRequest._id, status: 'PENDING' },
+      { $set: { status: 'ACCEPTED' } },
+      { new: true }
+    );
+    if (!acceptedRequest) {
+      // The request was processed concurrently — undo the claim so Job state
+      // stays consistent with JobRequest state.
+      await Job.findOneAndUpdate(
+        { _id: job._id, status: JOB_STATUS.ACCEPTED, worker: req.user._id },
+        { $set: { status: JOB_STATUS.REQUEST_SENT } }
+      );
+      return res.status(400).json({ success: false, message: 'Request already processed' });
+    }
+
     await updateHonourScore(req.user._id, 'worker', 'QUICK_RESPONSE');
     await NOTIFICATIONS.jobAccepted(jobRequest.employer, jobRequest.job._id, req.user.name);
     emitToUser(getIo(req), jobRequest.employer, 'requestAccepted', {
@@ -453,8 +510,27 @@ exports.logDayComplete = async (req, res) => {
     if (!todayLog.arrivalConfirmed)
       return res.status(400).json({ success: false, message: 'Arrival not confirmed yet' });
 
-    const now      = new Date();
-    const payAmount = req.body.payAmount || todayLog.payAmount || job.wage;
+    const now = new Date();
+
+    // Validate the released pay amount against the agreed wage (audit §11.4):
+    // the employer must pay at least the agreed daily wage for a completed day.
+    // Paying more (bonus) is a legitimate employer choice; underpaying is not.
+    let payAmount;
+    const inputPay = req.body.payAmount;
+    if (inputPay !== undefined && inputPay !== null && inputPay !== '') {
+      payAmount = Number(inputPay);
+      if (!Number.isFinite(payAmount) || payAmount <= 0)
+        return res.status(400).json({ success: false, message: 'payAmount must be a positive number' });
+      if (payAmount < job.wage)
+        return res.status(400).json({
+          success: false,
+          message: `payAmount (₹${payAmount}) cannot be less than the agreed wage (₹${job.wage})`,
+        });
+    } else {
+      payAmount = todayLog.payAmount || job.wage;
+    }
+    if (!Number.isFinite(payAmount) || payAmount <= 0)
+      return res.status(400).json({ success: false, message: 'No valid pay amount available for this day' });
 
     todayLog.dayCompleted      = true;
     todayLog.dayCompletedAt    = now;
@@ -669,10 +745,28 @@ exports.approveAndPayHourly = async (req, res) => {
     if (job.status !== JOB_STATUS.WORK_DONE)
       return res.status(400).json({ success: false, message: 'Work not marked done yet' });
 
-    // Employer can override hours (in case of dispute resolution)
-    const approvedHours  = parseFloat(req.body.approvedHours) || parseFloat(
+    // Recorded (clocked) hours from the worker's clock-in / clock-out
+    const clockedHours = parseFloat(
       ((new Date(job.timeLog.completedAt) - new Date(job.timeLog.startedAt)) / (1000 * 60 * 60)).toFixed(2)
     );
+
+    // Employer can adjust the hours, but only within the existing
+    // HOUR_ADJUSTMENT_THRESHOLD around the recorded time (audit §11.4 —
+    // the threshold existed in lifecyclePolicies.js but was never enforced).
+    let approvedHours;
+    const inputHours = req.body.approvedHours;
+    if (inputHours !== undefined && inputHours !== null && inputHours !== '') {
+      approvedHours = Number(inputHours);
+      if (!Number.isFinite(approvedHours) || approvedHours <= 0)
+        return res.status(400).json({ success: false, message: 'approvedHours must be a positive number' });
+      if (Math.abs(approvedHours - clockedHours) > POLICIES.HOUR_ADJUSTMENT_THRESHOLD + 1e-9)
+        return res.status(400).json({
+          success: false,
+          message: `approvedHours (${approvedHours}) cannot differ from the recorded ${clockedHours} hrs by more than ${POLICIES.HOUR_ADJUSTMENT_THRESHOLD} hour(s). Raise a dispute for larger adjustments.`,
+        });
+    } else {
+      approvedHours = clockedHours;
+    }
     const totalAmount    = parseFloat((approvedHours * job.wage).toFixed(2));
 
     job.status                        = JOB_STATUS.PAYMENT_PENDING;
@@ -786,7 +880,9 @@ exports.searchWorkers = async (req, res) => {
       availabilityStatus: true, status: 'approved',
       isActive: true, isDeleted: { $ne: true }
     };
-    if (workerType) query.workerTypeName = { $regex: workerType, $options: 'i' };
+    // Escape user input before regex construction (audit S7) — search stays a
+    // literal substring match and cannot be used as a ReDoS vector.
+    if (workerType) query.workerTypeName = { $regex: escapeRegExp(workerType), $options: 'i' };
     if (pincode)    query.pincode        = pincode;
     const [workers, total] = await Promise.all([
       Worker.find(query)
@@ -818,15 +914,40 @@ exports.cancelJob = async (req, res) => {
         message: `Cannot delete a job with status: ${job.status}. Only OPEN or REQUEST_SENT jobs can be deleted.`,
       });
 
-    job.status    = 'CANCELLED';
-    job.adminNote = (job.adminNote || '') + `\n[CANCELLED BY EMPLOYER] ${new Date().toISOString()}`;
-    await job.save();
+    // Capture the pre-cancellation state BEFORE mutating (audit §11.2): the old
+    // code overwrote status first, making the REQUEST_SENT branch below
+    // unreachable — pending requests were never expired and the worker was
+    // never notified, leaving the door open to accept-after-cancel.
+    const wasRequestSent = job.status === JOB_STATUS.REQUEST_SENT;
+
+    // Atomic (audit §11.1): only cancels if the status is still cancellable at
+    // the moment of the write, so cancellation can never overwrite a newer
+    // transition (e.g. the worker's acceptance).
+    const cancelledJob = await Job.findOneAndUpdate(
+      { _id: job._id, status: { $in: cancellable } },
+      {
+        $set: {
+          status: 'CANCELLED',
+          adminNote: (job.adminNote || '') + `\n[CANCELLED BY EMPLOYER] ${new Date().toISOString()}`,
+        },
+      },
+      { new: true }
+    );
+    if (!cancelledJob) {
+      const currentJob = await Job.findById(job._id).select('status');
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete a job with status: ${currentJob?.status}. Only OPEN or REQUEST_SENT jobs can be deleted.`,
+      });
+    }
 
     // Decrement employer active job count
     await Employer.findByIdAndUpdate(req.user._id, { $inc: { activeJobs: -1 } });
 
-    // If request was already sent to a worker, notify them it was cancelled
-    if (job.status === 'REQUEST_SENT' && job.worker) {
+    // If a request was pending when cancelled, expire it and notify the worker.
+    // Together with the job-status condition in acceptJob, this guarantees a
+    // cancelled job can never be resurrected by accepting an old request.
+    if (wasRequestSent && job.worker) {
       await JobRequest.updateMany(
         { job: job._id, status: 'PENDING' },
         { status: 'EXPIRED' }
