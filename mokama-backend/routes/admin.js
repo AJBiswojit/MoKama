@@ -10,6 +10,8 @@ const Worker   = require('../models/Worker');
 const Employer = require('../models/Employer');
 const { sendEmail }      = require('../utils/emailOtp');
 const { logAdminAction } = require('../utils/adminLog');
+const AppError     = require('../utils/AppError');
+const asyncHandler = require('../utils/asyncHandler');
 
 // ── Email templates ──
 const approvalEmail = (name) => `
@@ -72,107 +74,97 @@ router.get('/jobs',      getAllJobs);
 router.get('/deleted-users', getDeletedUsers);
 
 // ── Pending approvals ──
-router.get('/pending-users', async (req, res) => {
-  try {
-    const [workers, employers] = await Promise.all([
-      Worker.find({ status: 'pending', isVerified: true, isDeleted: { $ne: true } })
-        .select('name mobile email workerTypeName honourScore createdAt status')
-        .sort({ createdAt: -1 }),
-      Employer.find({ status: 'pending', isVerified: true, isDeleted: { $ne: true } })
-        .select('name mobile email employerCategoryName honourScore createdAt status')
-        .sort({ createdAt: -1 }),
-    ]);
-    res.json({ success: true, workers, employers });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-});
+router.get('/pending-users', asyncHandler(async (req, res) => {
+  const [workers, employers] = await Promise.all([
+    Worker.find({ status: 'pending', isVerified: true, isDeleted: { $ne: true } })
+      .select('name mobile email workerTypeName honourScore createdAt status')
+      .sort({ createdAt: -1 }),
+    Employer.find({ status: 'pending', isVerified: true, isDeleted: { $ne: true } })
+      .select('name mobile email employerCategoryName honourScore createdAt status')
+      .sort({ createdAt: -1 }),
+  ]);
+  res.json({ success: true, workers, employers });
+}));
 
 // ── Job actions ──
-router.patch('/jobs/:jobId/force-close', async (req, res) => {
-  try {
-    const Job = require('../models/Job');
-    const { JOB_STATUS } = require('../models/Job');
-    const { note } = req.body;
-    const job = await Job.findByIdAndUpdate(
-      req.params.jobId,
-      { status: JOB_STATUS.CANCELLED, adminNote: note || 'Force closed by admin' },
-      { new: true }
-    );
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    logAdminAction(req.user, 'FORCE_CLOSED_JOB', {
-      id: job._id, type: 'job', name: job.title,
-      details: note || 'Force closed by admin'
-    });
-    res.json({ success: true, message: 'Job force closed', job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-});
+router.patch('/jobs/:jobId/force-close', asyncHandler(async (req, res) => {
+  const Job = require('../models/Job');
+  const { JOB_STATUS } = require('../models/Job');
+  const { note } = req.body;
+  const job = await Job.findByIdAndUpdate(
+    req.params.jobId,
+    { status: JOB_STATUS.CANCELLED, adminNote: note || 'Force closed by admin' },
+    { new: true }
+  );
+  if (!job) throw new AppError(404, 'Job not found');
+  logAdminAction(req.user, 'FORCE_CLOSED_JOB', {
+    id: job._id, type: 'job', name: job.title,
+    details: note || 'Force closed by admin'
+  });
+  res.json({ success: true, message: 'Job force closed', job });
+}));
 
 // ── Honour score ──
 router.post('/penalize',        penalizeUser);
 router.post('/increase-honour', increaseHonourScore);
 
 // ── Availability override ──
-router.patch('/workers/:workerId/availability', async (req, res) => {
-  try {
-    const { availabilityStatus } = req.body;
-    if (typeof availabilityStatus !== 'boolean')
-      return res.status(400).json({ success: false, message: 'availabilityStatus must be boolean' });
-    const worker = await Worker.findByIdAndUpdate(
-      req.params.workerId, { availabilityStatus }, { new: true }
-    ).select('-emailOtp -emailOtpExpiry');
-    if (!worker) return res.status(404).json({ success: false, message: 'Worker not found' });
-    res.json({ success: true, availabilityStatus: worker.availabilityStatus });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-});
+router.patch('/workers/:workerId/availability', asyncHandler(async (req, res) => {
+  const { availabilityStatus } = req.body;
+  if (typeof availabilityStatus !== 'boolean')
+    throw new AppError(400, 'availabilityStatus must be boolean');
+  const worker = await Worker.findByIdAndUpdate(
+    req.params.workerId, { availabilityStatus }, { new: true }
+  ).select('-emailOtp -emailOtpExpiry');
+  if (!worker) throw new AppError(404, 'Worker not found');
+  res.json({ success: true, availabilityStatus: worker.availabilityStatus });
+}));
 
 // ── IMPORTANT: Specific action routes MUST come before generic :param routes ──
 // Approve — uses adminController.approveUser (sends branded email)
 router.patch('/users/:userType/:userId/approve', approveUser);
 
 // Reject — Fix 4: sends rejection email
-router.patch('/users/:userType/:userId/reject', async (req, res) => {
-  try {
-    const { reason } = req.body;
-    const Model = req.params.userType === 'worker' ? Worker : Employer;
-    const user = await Model.findByIdAndUpdate(
-      req.params.userId,
-      { status: 'rejected', adminNote: reason || 'Rejected by admin' },
-      { new: true }
-    ).select('-emailOtp -emailOtpExpiry');
-    if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+router.patch('/users/:userType/:userId/reject', asyncHandler(async (req, res) => {
+  const { reason } = req.body;
+  const Model = req.params.userType === 'worker' ? Worker : Employer;
+  const user = await Model.findByIdAndUpdate(
+    req.params.userId,
+    { status: 'rejected', adminNote: reason || 'Rejected by admin' },
+    { new: true }
+  ).select('-emailOtp -emailOtpExpiry');
+  if (!user) throw new AppError(404, 'User not found');
 
-    // Send rejection email (non-blocking)
-    if (user.email) {
-      sendEmail(
-        user.email,
-        'Update on Your MoKama Account',
-        rejectionEmail(user.name, reason)
-      );
-    }
+  // Send rejection email (non-blocking)
+  if (user.email) {
+    sendEmail(
+      user.email,
+      'Update on Your MoKama Account',
+      rejectionEmail(user.name, reason)
+    );
+  }
 
-    logAdminAction(req.user, 'REJECTED_USER', {
-      id: user._id, type: req.params.userType, name: user.name,
-      details: reason || 'No reason given'
-    });
-    res.json({ success: true, message: `${req.params.userType} rejected`, status: user.status });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-});
+  logAdminAction(req.user, 'REJECTED_USER', {
+    id: user._id, type: req.params.userType, name: user.name,
+    details: reason || 'No reason given'
+  });
+  res.json({ success: true, message: `${req.params.userType} rejected`, status: user.status });
+}));
 
 // Restore
-router.patch('/users/:userType/:userId/restore', async (req, res) => {
-  try {
-    const Model = req.params.userType === 'worker' ? Worker : Employer;
-    const user  = await Model.findByIdAndUpdate(
-      req.params.userId,
-      { isDeleted: false, deletedAt: null, deleteNote: '', isActive: true },
-      { new: true }
-    ).select('-emailOtp -emailOtpExpiry');
-    if (!user) return res.status(404).json({ success: false, message: 'User not found' });
-    logAdminAction(req.user, 'RESTORED_USER', {
-      id: user._id, type: req.params.userType, name: user.name,
-    });
-    res.json({ success: true, message: `${req.params.userType} restored successfully` });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-});
+router.patch('/users/:userType/:userId/restore', asyncHandler(async (req, res) => {
+  const Model = req.params.userType === 'worker' ? Worker : Employer;
+  const user  = await Model.findByIdAndUpdate(
+    req.params.userId,
+    { isDeleted: false, deletedAt: null, deleteNote: '', isActive: true },
+    { new: true }
+  ).select('-emailOtp -emailOtpExpiry');
+  if (!user) throw new AppError(404, 'User not found');
+  logAdminAction(req.user, 'RESTORED_USER', {
+    id: user._id, type: req.params.userType, name: user.name,
+  });
+  res.json({ success: true, message: `${req.params.userType} restored successfully` });
+}));
 
 // Toggle active/inactive — comes AFTER specific named routes
 router.patch('/users/:userType/:userId/toggle', toggleUserStatus);
@@ -188,19 +180,17 @@ router.get('/activity-log', getAdminLog);
 
 
 // Hide / unhide a job (soft delete for jobs)
-router.patch('/jobs/:jobId/toggle-hidden', async (req, res) => {
-  try {
-    const Job = require('../models/Job');
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    job.isHidden = !job.isHidden;
-    await job.save();
-    logAdminAction(req.user, job.isHidden ? 'HID_JOB' : 'UNHID_JOB', {
-      id: job._id, type: 'job', name: job.title,
-    });
-    res.json({ success: true, isHidden: job.isHidden,
-      message: `Job ${job.isHidden ? 'hidden' : 'unhidden'} successfully` });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-});
+router.patch('/jobs/:jobId/toggle-hidden', asyncHandler(async (req, res) => {
+  const Job = require('../models/Job');
+  const job = await Job.findById(req.params.jobId);
+  if (!job) throw new AppError(404, 'Job not found');
+  job.isHidden = !job.isHidden;
+  await job.save();
+  logAdminAction(req.user, job.isHidden ? 'HID_JOB' : 'UNHID_JOB', {
+    id: job._id, type: 'job', name: job.title,
+  });
+  res.json({ success: true, isHidden: job.isHidden,
+    message: `Job ${job.isHidden ? 'hidden' : 'unhidden'} successfully` });
+}));
 
 module.exports = router;

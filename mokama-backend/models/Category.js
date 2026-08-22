@@ -38,6 +38,8 @@ async function seedDefaults() {
   }
 }
 
-setTimeout(seedDefaults, 3000);
-
-module.exports = { WorkerType, EmployerCategory };
+// NOTE: no implicit `setTimeout(seedDefaults, 3000)` here any more (audit §9.1,
+// Phase 2 task 2.9). Importing this module performs no delayed database write;
+// `seedDefaults` is exported and invoked explicitly from server.js after the
+// MongoDB connection succeeds — deterministic, and never pollutes tests.
+module.exports = { WorkerType, EmployerCategory, seedDefaults };

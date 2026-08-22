@@ -1,7 +1,7 @@
-# MoKama Backend — Phase 1 Test Suite
+# MoKama Backend — Test Suite
 
-Minimum test setup created for Phase 1 (business-logic stabilization). Jest +
-supertest against the real routes/controllers/models.
+Jest + supertest against the real routes/controllers/models, backed by
+`mongodb-memory-server` (a real, throwaway mongod — never a mock).
 
 ## Running
 
@@ -28,13 +28,16 @@ Each test file gets a fresh database; no state leaks between files.
 - `NODE_ENV=test` is forced in `tests/setup.js`. Effects: email sending takes
   the dev path (no Brevo calls; OTPs returned as `devOtp`), and the
   `cron/jobExpiry.js` schedules are NOT started (its handler functions are
-  invoked directly by the payment-delay idempotency tests). The lifecycle
-  engine (`cron/jobLifecycle.js` / `startLifecycleCron`) is never loaded.
-- The pre-existing module-load seed timers (`models/Category.js` @3s,
-  `controllers/adminController.js` seedAdmin @5s) are allowed to complete
-  before each file disconnects (see `tests/setup.js`).
+  invoked directly by the expiration tests). The lifecycle engine
+  (`cron/jobLifecycle.js` / `startLifecycleCron`) is never loaded.
+- Phase 2 removed the module-load seed timers (`models/Category.js` @3s,
+  `controllers/adminController.js` seedAdmin @5s). Importing those modules no
+  longer performs any delayed DB write; seeding is explicit (called from
+  `server.js` after the MongoDB connection succeeds). No settle-wait is needed.
 
-## Coverage (Phase 1)
+## Coverage
+
+### Phase 1 (business-logic stabilisation)
 
 | Area | File(s) |
 |---|---|
@@ -47,3 +50,16 @@ Each test file gets a fresh database; no state leaks between files.
 | WORKING/ACTIVE status query fixes | `dashboard.status.test.js`, `admin.stats.test.js` |
 | Search regex metacharacter input | `search.test.js` |
 | End-to-end worker / employer / admin regression flows | `regression.flows.test.js` |
+
+### Phase 2 (engineering foundations)
+
+| Area | File(s) |
+|---|---|
+| `expireJobRequests` state race (atomic, conditional reopen) | `expiration.test.js` |
+| `AppError` / `asyncHandler` / global error middleware | `errorHandling.test.js` |
+| Zod request validation (job, auth, payment) | `validation.test.js` |
+| Centralised job ownership (`loadJob` + `requireJob*`) | `jobOwnership.test.js` |
+| `Employer.activeJobs` counter correctness | `activeJobs.test.js` |
+| Job-list projection + pagination | `pagination.test.js` |
+| Structured logging (pino redaction, error-logging) | `logging.test.js` |
+| Seed-timer test pollution removal | `seeding.test.js` |
