@@ -9,8 +9,30 @@ const { sendEmail }         = require('../utils/emailOtp');
 const { emitToUser }        = require('../socket/socketHandler');
 const escapeRegExp          = require('../utils/escapeRegExp');
 const { POLICIES }          = require('../utils/lifecyclePolicies');
+const AppError              = require('../utils/AppError');
+const asyncHandler          = require('../utils/asyncHandler');
+const logger                = require('../utils/logger');
+const { incrementActiveJobs, decrementActiveJobs } = require('../utils/activeJobs');
 
 const getIo = (req) => req.app.get('io');
+
+// Fields the worker/employer job lists never render (audit §9.1 / §17 dead
+// GPS & anti-fraud proof). Excluded so list queries stop shipping unused data.
+// Everything the dashboards actually read (workLog, timeLog, timeline,
+// pendingAction, attendanceStatus, dispute fields, …) is intentionally kept.
+const JOB_LIST_PROJECTION = [
+  '-jobSiteLat', '-jobSiteLng', '-geofenceRadiusMeters',
+  '-fraudFlag', '-fraudNote',
+  '-nextActionAt',
+  '-bookingAutoConfirmed', '-arrivalAutoConfirmed', '-dayAutoCompleted',
+  '-payAutoReleased', '-paymentAutoConfirmed',
+  '-disputeEscalated', '-paymentDelayPenalisedAt',
+  '-workLog.gpsLat', '-workLog.gpsLng', '-workLog.gpsAccuracyMeters',
+  '-workLog.distanceFromJobMeters', '-workLog.withinGeofence',
+  '-workLog.photoProofUrl', '-workLog.isSuspicious', '-workLog.suspicionNote',
+  '-workLog.reviewWindowEnds', '-workLog.flaggedForReview',
+  '-timeLog.isSuspicious', '-timeLog.suspicionFlags', '-timeLog.reviewWindowEnds',
+].join(' ');
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -105,880 +127,851 @@ async function triggerJobMatching(job) {
           View Jobs
         </a>
       </div>`
-    ).catch(err => console.error('Job matching email failed:', err.message));
+    ).catch(err => logger.error({ err: err.message, jobId: job._id }, 'job matching email failed'));
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CREATE JOB
 // ─────────────────────────────────────────────────────────────────────────────
-exports.createJob = async (req, res) => {
-  try {
-    const {
-      title, workerType, workerTypeName, description, workersNeeded,
-      jobType,
-      address, landmark, state, district, block, pincode,
-      startDate, numberOfDays, reportTime, workShift,
-      customShiftStart, customShiftEnd, workingDays, breakIncluded,
-      arrivalTime, estimatedHours, multiDay, flexibility,
-      wage, paymentMode,
-      experienceRequired, genderPreference, urgency,
-    } = req.body;
+exports.createJob = asyncHandler(async (req, res) => {
+  const {
+    title, workerType, workerTypeName, description, workersNeeded,
+    jobType,
+    address, landmark, state, district, block, pincode,
+    startDate, numberOfDays, reportTime, workShift,
+    customShiftStart, customShiftEnd, workingDays, breakIncluded,
+    arrivalTime, estimatedHours, multiDay, flexibility,
+    wage, paymentMode,
+    experienceRequired, genderPreference, urgency,
+  } = req.body;
 
-    const mongoose = require('mongoose');
-    const { WorkerType } = require('../models/Category');
+  const mongoose = require('mongoose');
+  const { WorkerType } = require('../models/Category');
 
-    // Resolve workerType ObjectId
-    let workerTypeId   = undefined;
-    let resolvedName   = workerTypeName || workerType || '';
-    if (workerType) {
-      if (mongoose.Types.ObjectId.isValid(workerType)) {
-        workerTypeId = workerType;
-      } else {
-        const wt = await WorkerType.findOne({ name: workerType });
-        if (wt) { workerTypeId = wt._id; resolvedName = wt.name; }
-        else    { resolvedName = workerType; }
-      }
+  // Resolve workerType ObjectId
+  let workerTypeId   = undefined;
+  let resolvedName   = workerTypeName || workerType || '';
+  if (workerType) {
+    if (mongoose.Types.ObjectId.isValid(workerType)) {
+      workerTypeId = workerType;
+    } else {
+      const wt = await WorkerType.findOne({ name: workerType });
+      if (wt) { workerTypeId = wt._id; resolvedName = wt.name; }
+      else    { resolvedName = workerType; }
     }
+  }
 
-    // Calculate endDate for per_day jobs
-    let endDate = null;
-    if (jobType === 'per_day' && startDate && numberOfDays) {
-      const days  = parseInt(numberOfDays) || 1;
-      const wDays = Array.isArray(workingDays) ? workingDays : ['Mon','Tue','Wed','Thu','Fri','Sat'];
-      const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-      const activeDays = new Set(wDays.map(d => dayMap[d]).filter(n => n !== undefined));
-      const cursor = new Date(startDate);
-      cursor.setHours(0, 0, 0, 0);
-      let counted = 0; let iters = 0;
-      while (counted < days && iters < 120) {
-        iters++;
-        if (activeDays.size === 0 || activeDays.has(cursor.getDay())) counted++;
-        if (counted < days) cursor.setDate(cursor.getDate() + 1);
-      }
-      endDate = new Date(cursor);
+  // Calculate endDate for per_day jobs
+  let endDate = null;
+  if (jobType === 'per_day' && startDate && numberOfDays) {
+    const days  = parseInt(numberOfDays) || 1;
+    const wDays = Array.isArray(workingDays) ? workingDays : ['Mon','Tue','Wed','Thu','Fri','Sat'];
+    const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const activeDays = new Set(wDays.map(d => dayMap[d]).filter(n => n !== undefined));
+    const cursor = new Date(startDate);
+    cursor.setHours(0, 0, 0, 0);
+    let counted = 0; let iters = 0;
+    while (counted < days && iters < 120) {
+      iters++;
+      if (activeDays.size === 0 || activeDays.has(cursor.getDay())) counted++;
+      if (counted < days) cursor.setDate(cursor.getDate() + 1);
     }
+    endDate = new Date(cursor);
+  }
 
-    const job = await Job.create({
-      title, description,
-      workerType: workerTypeId, workerTypeName: resolvedName,
-      workersNeeded: workersNeeded || 1,
-      jobType: jobType || 'per_day',
-      address, landmark: landmark || '', state, district, block, pincode,
-      startDate, numberOfDays: numberOfDays || 1, endDate,
-      reportTime: reportTime || '08:00',
-      workShift: workShift || 'full_day',
-      customShiftStart: customShiftStart || '',
-      customShiftEnd:   customShiftEnd   || '',
-      workingDays: Array.isArray(workingDays) ? workingDays : ['Mon','Tue','Wed','Thu','Fri','Sat'],
-      breakIncluded: breakIncluded !== false,
-      arrivalTime:    arrivalTime    || '',
-      estimatedHours: estimatedHours || 0,
-      multiDay:       multiDay       || false,
-      flexibility:    flexibility    || 'exact',
-      wage, paymentMode: paymentMode || 'cash',
-      experienceRequired: experienceRequired || 'none',
-      genderPreference:   genderPreference   || 'any',
-      urgency:            urgency            || 'normal',
-      employer: req.user._id,
-      status:   JOB_STATUS.OPEN,
-    });
+  const job = await Job.create({
+    title, description,
+    workerType: workerTypeId, workerTypeName: resolvedName,
+    workersNeeded: workersNeeded || 1,
+    jobType: jobType || 'per_day',
+    address, landmark: landmark || '', state, district, block, pincode,
+    startDate, numberOfDays: numberOfDays || 1, endDate,
+    reportTime: reportTime || '08:00',
+    workShift: workShift || 'full_day',
+    customShiftStart: customShiftStart || '',
+    customShiftEnd:   customShiftEnd   || '',
+    workingDays: Array.isArray(workingDays) ? workingDays : ['Mon','Tue','Wed','Thu','Fri','Sat'],
+    breakIncluded: breakIncluded !== false,
+    arrivalTime:    arrivalTime    || '',
+    estimatedHours: estimatedHours || 0,
+    multiDay:       multiDay       || false,
+    flexibility:    flexibility    || 'exact',
+    wage, paymentMode: paymentMode || 'cash',
+    experienceRequired: experienceRequired || 'none',
+    genderPreference:   genderPreference   || 'any',
+    urgency:            urgency            || 'normal',
+    employer: req.user._id,
+    status:   JOB_STATUS.OPEN,
+  });
 
-    await Employer.findByIdAndUpdate(req.user._id, { $inc: { activeJobs: 1 } });
-    triggerJobMatching(job).catch(e => console.error('Matching error:', e.message));
+  // NOTE: activeJobs is NOT incremented here — an OPEN job has no assigned
+  // worker yet and is not in ACTIVE_JOB_STATUSES (audit §11.3 / task 2.5).
+  triggerJobMatching(job).catch(e => logger.error({ err: e.message, jobId: job._id }, 'matching error'));
 
-    res.status(201).json({ success: true, job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id, employerId: req.user._id, jobType: job.jobType }, 'job created');
+  res.status(201).json({ success: true, job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SEND JOB REQUEST  [Employer → Worker]
 // ─────────────────────────────────────────────────────────────────────────────
-exports.sendJobRequest = async (req, res) => {
+exports.sendJobRequest = asyncHandler(async (req, res) => {
+  const { jobId, workerId } = req.body;
+  const [job, worker] = await Promise.all([Job.findById(jobId), Worker.findById(workerId)]);
+  if (!job)    throw new AppError(404, 'Job not found');
+  if (!worker) throw new AppError(404, 'Worker not found');
+  if (job.employer.toString() !== req.user._id.toString())
+    throw new AppError(403, 'Not your job');
+  if (job.status !== JOB_STATUS.OPEN)
+    throw new AppError(400, 'Job is not open');
+
+  const existing = await JobRequest.findOne({ job: jobId, worker: workerId, status: { $in: ['PENDING','ACCEPTED'] } });
+  if (existing) throw new AppError(400,
+    existing.status === 'ACCEPTED' ? 'Worker already accepted.' : 'Request already pending.');
+
+  const workerBusy = await Job.findOne({
+    worker: workerId,
+    status: { $in: [JOB_STATUS.ACCEPTED, JOB_STATUS.BOOKING_CONFIRMED, JOB_STATUS.ARRIVED, JOB_STATUS.WORK_IN_PROGRESS] }
+  });
+  if (workerBusy) throw new AppError(400, 'Worker is currently busy.');
+
+  const expiryMins = parseInt(process.env.JOB_REQUEST_EXPIRY_MINUTES) || 10;
+  const expiresAt  = new Date(Date.now() + expiryMins * 60 * 1000);
+
+  // Atomic claim (audit §11.1): the update only succeeds if the job is STILL
+  // OPEN at the moment the database writes. Two concurrent send-request calls
+  // can no longer both pass the OPEN check and double-book the job — the
+  // loser gets a null result here and an error response.
+  const claimedJob = await Job.findOneAndUpdate(
+    { _id: job._id, status: JOB_STATUS.OPEN },
+    { $set: { status: JOB_STATUS.REQUEST_SENT, worker: workerId } },
+    { new: true }
+  );
+  if (!claimedJob)
+    throw new AppError(400, 'Job is not open');
+
+  // Create the request only after the job is claimed, so a losing concurrent
+  // call never leaves an orphaned request behind.
+  let jobRequest;
   try {
-    const { jobId, workerId } = req.body;
-    const [job, worker] = await Promise.all([Job.findById(jobId), Worker.findById(workerId)]);
-    if (!job)    return res.status(404).json({ success: false, message: 'Job not found' });
-    if (!worker) return res.status(404).json({ success: false, message: 'Worker not found' });
-    if (job.employer.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.status !== JOB_STATUS.OPEN)
-      return res.status(400).json({ success: false, message: 'Job is not open' });
-
-    const existing = await JobRequest.findOne({ job: jobId, worker: workerId, status: { $in: ['PENDING','ACCEPTED'] } });
-    if (existing) return res.status(400).json({ success: false, message:
-      existing.status === 'ACCEPTED' ? 'Worker already accepted.' : 'Request already pending.' });
-
-    const workerBusy = await Job.findOne({
-      worker: workerId,
-      status: { $in: [JOB_STATUS.ACCEPTED, JOB_STATUS.BOOKING_CONFIRMED, JOB_STATUS.ARRIVED, JOB_STATUS.WORK_IN_PROGRESS] }
-    });
-    if (workerBusy) return res.status(400).json({ success: false, message: 'Worker is currently busy.' });
-
-    const expiryMins = parseInt(process.env.JOB_REQUEST_EXPIRY_MINUTES) || 10;
-    const expiresAt  = new Date(Date.now() + expiryMins * 60 * 1000);
-
-    // Atomic claim (audit §11.1): the update only succeeds if the job is STILL
-    // OPEN at the moment the database writes. Two concurrent send-request calls
-    // can no longer both pass the OPEN check and double-book the job — the
-    // loser gets a null result here and an error response.
-    const claimedJob = await Job.findOneAndUpdate(
-      { _id: job._id, status: JOB_STATUS.OPEN },
-      { $set: { status: JOB_STATUS.REQUEST_SENT, worker: workerId } },
-      { new: true }
+    jobRequest = await JobRequest.create({ job: jobId, worker: workerId, employer: req.user._id, expiresAt });
+  } catch (err) {
+    // Compensate — release the claim so the Job stays consistent with its requests
+    await Job.findOneAndUpdate(
+      { _id: job._id, status: JOB_STATUS.REQUEST_SENT, worker: workerId },
+      { $set: { status: JOB_STATUS.OPEN, worker: null } }
     );
-    if (!claimedJob)
-      return res.status(400).json({ success: false, message: 'Job is not open' });
+    throw err;
+  }
 
-    // Create the request only after the job is claimed, so a losing concurrent
-    // call never leaves an orphaned request behind.
-    let jobRequest;
-    try {
-      jobRequest = await JobRequest.create({ job: jobId, worker: workerId, employer: req.user._id, expiresAt });
-    } catch (err) {
-      // Compensate — release the claim so the Job stays consistent with its requests
-      await Job.findOneAndUpdate(
-        { _id: job._id, status: JOB_STATUS.REQUEST_SENT, worker: workerId },
-        { $set: { status: JOB_STATUS.OPEN, worker: null } }
-      );
-      throw err;
-    }
+  await NOTIFICATIONS.jobRequestSent(workerId, jobId, job.title);
+  emitToUser(getIo(req), workerId, 'requestReceived', {
+    jobId, jobTitle: job.title, employerName: req.user.name,
+    wage: job.wage, jobType: job.jobType,
+    address: job.address, district: job.district,
+    requestId: jobRequest._id, expiresAt,
+  });
 
-    await NOTIFICATIONS.jobRequestSent(workerId, jobId, job.title);
-    emitToUser(getIo(req), workerId, 'requestReceived', {
-      jobId, jobTitle: job.title, employerName: req.user.name,
-      wage: job.wage, jobType: job.jobType,
-      address: job.address, district: job.district,
-      requestId: jobRequest._id, expiresAt,
-    });
+  const employer = await Employer.findById(req.user._id).select('name');
+  const wageLabel = job.jobType === 'per_hour' ? `₹${job.wage}/hr` : `₹${job.wage}/day`;
+  sendEmail(worker.email, `New Job Request — ${job.title} | MoKama`,
+    `<div style="font-family:Arial;max-width:480px;margin:0 auto;background:#0a0a0a;color:#f0f0f0;padding:32px;border-radius:16px;">
+      <h2 style="color:#ff2400;">New Job Request</h2>
+      <p>Hi ${worker.name}, you have a new request from <strong>${employer?.name}</strong>!</p>
+      <div style="background:#1a1a1a;border:1px solid #2a2a2a;border-radius:12px;padding:20px;margin:16px 0;">
+        <p><strong>Job:</strong> ${job.title}</p>
+        <p style="color:#ff2400;"><strong>Pay:</strong> ${wageLabel}</p>
+        <p><strong>Location:</strong> ${job.address}, ${job.district}</p>
+        <p><strong>Start Date:</strong> ${new Date(job.startDate).toLocaleDateString('en-IN')}</p>
+      </div>
+      <p style="color:#ff2400;font-weight:bold;">⏱ Respond within ${expiryMins} minutes</p>
+      <a href="${process.env.FRONTEND_URL}/worker/dashboard/requests"
+         style="display:block;background:#ff2400;color:white;text-align:center;padding:14px;border-radius:10px;text-decoration:none;font-weight:bold;">
+        View & Respond Now
+      </a>
+    </div>`
+  ).catch(err => logger.error({ err: err.message, jobId, workerId }, 'job request email failed'));
 
-    const employer = await Employer.findById(req.user._id).select('name');
-    const wageLabel = job.jobType === 'per_hour' ? `₹${job.wage}/hr` : `₹${job.wage}/day`;
-    sendEmail(worker.email, `New Job Request — ${job.title} | MoKama`,
-      `<div style="font-family:Arial;max-width:480px;margin:0 auto;background:#0a0a0a;color:#f0f0f0;padding:32px;border-radius:16px;">
-        <h2 style="color:#ff2400;">New Job Request</h2>
-        <p>Hi ${worker.name}, you have a new request from <strong>${employer?.name}</strong>!</p>
-        <div style="background:#1a1a1a;border:1px solid #2a2a2a;border-radius:12px;padding:20px;margin:16px 0;">
-          <p><strong>Job:</strong> ${job.title}</p>
-          <p style="color:#ff2400;"><strong>Pay:</strong> ${wageLabel}</p>
-          <p><strong>Location:</strong> ${job.address}, ${job.district}</p>
-          <p><strong>Start Date:</strong> ${new Date(job.startDate).toLocaleDateString('en-IN')}</p>
-        </div>
-        <p style="color:#ff2400;font-weight:bold;">⏱ Respond within ${expiryMins} minutes</p>
-        <a href="${process.env.FRONTEND_URL}/worker/dashboard/requests"
-           style="display:block;background:#ff2400;color:white;text-align:center;padding:14px;border-radius:10px;text-decoration:none;font-weight:bold;">
-          View & Respond Now
-        </a>
-      </div>`
-    ).catch(err => console.error('Job request email failed:', err.message));
-
-    res.json({ success: true, message: 'Job request sent', jobRequest, expiresAt });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId, workerId, requestId: jobRequest._id }, 'job request sent');
+  res.json({ success: true, message: 'Job request sent', jobRequest, expiresAt });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // WORKER: Accept Job Request
 // ─────────────────────────────────────────────────────────────────────────────
-exports.acceptJob = async (req, res) => {
-  try {
-    const jobRequest = await JobRequest.findById(req.params.requestId).populate('job');
-    if (!jobRequest) return res.status(404).json({ success: false, message: 'Request not found' });
-    if (jobRequest.worker.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your request' });
-    if (jobRequest.status !== 'PENDING')
-      return res.status(400).json({ success: false, message: 'Request already processed' });
-    if (new Date() > jobRequest.expiresAt)
-      return res.status(400).json({ success: false, message: 'Request expired' });
+exports.acceptJob = asyncHandler(async (req, res) => {
+  const jobRequest = await JobRequest.findById(req.params.requestId).populate('job');
+  if (!jobRequest) throw new AppError(404, 'Request not found');
+  if (jobRequest.worker.toString() !== req.user._id.toString())
+    throw new AppError(403, 'Not your request');
+  if (jobRequest.status !== 'PENDING')
+    throw new AppError(400, 'Request already processed');
+  if (new Date() > jobRequest.expiresAt)
+    throw new AppError(400, 'Request expired');
 
-    // Atomic claim (audit §11.1 / §11.2): the update only succeeds if, at the
-    // moment of the write, the job is still in REQUEST_SENT for THIS worker.
-    // This is what makes acceptance concurrency-safe and guarantees a CANCELLED
-    // (or otherwise progressed/reassigned) job can never be resurrected.
-    const job = await Job.findOneAndUpdate(
-      {
-        _id: jobRequest.job._id,
-        status: JOB_STATUS.REQUEST_SENT,
-        worker: req.user._id,
-      },
-      { $set: { status: JOB_STATUS.ACCEPTED, worker: req.user._id } },
-      { new: true }
+  // Atomic claim (audit §11.1 / §11.2): the update only succeeds if, at the
+  // moment of the write, the job is still in REQUEST_SENT for THIS worker.
+  // This is what makes acceptance concurrency-safe and guarantees a CANCELLED
+  // (or otherwise progressed/reassigned) job can never be resurrected.
+  const job = await Job.findOneAndUpdate(
+    {
+      _id: jobRequest.job._id,
+      status: JOB_STATUS.REQUEST_SENT,
+      worker: req.user._id,
+    },
+    { $set: { status: JOB_STATUS.ACCEPTED, worker: req.user._id } },
+    { new: true }
+  );
+  if (!job) {
+    const currentJob = await Job.findById(jobRequest.job._id).select('status');
+    const message = currentJob?.status === JOB_STATUS.CANCELLED
+      ? 'This job has been cancelled and can no longer be accepted'
+      : 'Job is no longer available for acceptance';
+    throw new AppError(400, message);
+  }
+
+  // Mark the request ACCEPTED only if it is still PENDING, so two concurrent
+  // accepts of the same request cannot both succeed.
+  const acceptedRequest = await JobRequest.findOneAndUpdate(
+    { _id: jobRequest._id, status: 'PENDING' },
+    { $set: { status: 'ACCEPTED' } },
+    { new: true }
+  );
+  if (!acceptedRequest) {
+    // The request was processed concurrently — undo the claim so Job state
+    // stays consistent with JobRequest state.
+    await Job.findOneAndUpdate(
+      { _id: job._id, status: JOB_STATUS.ACCEPTED, worker: req.user._id },
+      { $set: { status: JOB_STATUS.REQUEST_SENT } }
     );
-    if (!job) {
-      const currentJob = await Job.findById(jobRequest.job._id).select('status');
-      const message = currentJob?.status === JOB_STATUS.CANCELLED
-        ? 'This job has been cancelled and can no longer be accepted'
-        : 'Job is no longer available for acceptance';
-      return res.status(400).json({ success: false, message });
-    }
+    throw new AppError(400, 'Request already processed');
+  }
 
-    // Mark the request ACCEPTED only if it is still PENDING, so two concurrent
-    // accepts of the same request cannot both succeed.
-    const acceptedRequest = await JobRequest.findOneAndUpdate(
-      { _id: jobRequest._id, status: 'PENDING' },
-      { $set: { status: 'ACCEPTED' } },
-      { new: true }
-    );
-    if (!acceptedRequest) {
-      // The request was processed concurrently — undo the claim so Job state
-      // stays consistent with JobRequest state.
-      await Job.findOneAndUpdate(
-        { _id: job._id, status: JOB_STATUS.ACCEPTED, worker: req.user._id },
-        { $set: { status: JOB_STATUS.REQUEST_SENT } }
-      );
-      return res.status(400).json({ success: false, message: 'Request already processed' });
-    }
+  // Entry into the first active state — activeJobs +1 (audit §11.3 / task 2.5).
+  await incrementActiveJobs(jobRequest.job.employer);
 
-    await updateHonourScore(req.user._id, 'worker', 'QUICK_RESPONSE');
-    await NOTIFICATIONS.jobAccepted(jobRequest.employer, jobRequest.job._id, req.user.name);
-    emitToUser(getIo(req), jobRequest.employer, 'requestAccepted', {
-      jobId: jobRequest.job._id, jobTitle: jobRequest.job.title, workerName: req.user.name,
-    });
+  await updateHonourScore(req.user._id, 'worker', 'QUICK_RESPONSE');
+  await NOTIFICATIONS.jobAccepted(jobRequest.employer, jobRequest.job._id, req.user.name);
+  emitToUser(getIo(req), jobRequest.employer, 'requestAccepted', {
+    jobId: jobRequest.job._id, jobTitle: jobRequest.job.title, workerName: req.user.name,
+  });
 
-    res.json({ success: true, message: 'Job accepted', job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: jobRequest.job._id, workerId: req.user._id }, 'job accepted');
+  res.json({ success: true, message: 'Job accepted', job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // WORKER: Reject Job Request
 // ─────────────────────────────────────────────────────────────────────────────
-exports.rejectJob = async (req, res) => {
-  try {
-    const jobRequest = await JobRequest.findById(req.params.requestId).populate('job');
-    if (!jobRequest) return res.status(404).json({ success: false, message: 'Request not found' });
-    if (jobRequest.worker.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your request' });
-    if (jobRequest.status !== 'PENDING')
-      return res.status(400).json({ success: false, message: 'Already processed' });
+exports.rejectJob = asyncHandler(async (req, res) => {
+  const jobRequest = await JobRequest.findById(req.params.requestId).populate('job');
+  if (!jobRequest) throw new AppError(404, 'Request not found');
+  if (jobRequest.worker.toString() !== req.user._id.toString())
+    throw new AppError(403, 'Not your request');
+  if (jobRequest.status !== 'PENDING')
+    throw new AppError(400, 'Already processed');
 
-    jobRequest.status = 'REJECTED'; await jobRequest.save();
-    const job = await Job.findByIdAndUpdate(
-      jobRequest.job._id,
-      { status: JOB_STATUS.OPEN, worker: null },
-      { new: true }
-    );
-    await NOTIFICATIONS.jobRejected(jobRequest.employer, jobRequest.job._id, req.user.name);
-    emitToUser(getIo(req), jobRequest.employer, 'requestRejected', {
-      jobId: jobRequest.job._id, jobTitle: jobRequest.job.title, workerName: req.user.name,
-    });
+  jobRequest.status = 'REJECTED'; await jobRequest.save();
+  const job = await Job.findByIdAndUpdate(
+    jobRequest.job._id,
+    { status: JOB_STATUS.OPEN, worker: null },
+    { new: true }
+  );
+  await NOTIFICATIONS.jobRejected(jobRequest.employer, jobRequest.job._id, req.user.name);
+  emitToUser(getIo(req), jobRequest.employer, 'requestRejected', {
+    jobId: jobRequest.job._id, jobTitle: jobRequest.job.title, workerName: req.user.name,
+  });
 
-    res.json({ success: true, message: 'Job rejected', job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  res.json({ success: true, message: 'Job rejected', job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // EMPLOYER: Confirm Booking  [ACCEPTED → BOOKING_CONFIRMED]
 // Generates workLog for per_day jobs
 // ─────────────────────────────────────────────────────────────────────────────
-exports.confirmBooking = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (job.employer.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.status !== JOB_STATUS.ACCEPTED)
-      return res.status(400).json({ success: false, message: 'Job must be in ACCEPTED state' });
+exports.confirmBooking = asyncHandler(async (req, res) => {
+  const job = req.job;
+  if (job.status !== JOB_STATUS.ACCEPTED)
+    throw new AppError(400, 'Job must be in ACCEPTED state');
 
-    job.status             = JOB_STATUS.BOOKING_CONFIRMED;
-    job.bookingConfirmedAt = new Date();
+  job.status             = JOB_STATUS.BOOKING_CONFIRMED;
+  job.bookingConfirmedAt = new Date();
 
-    // Generate daily work log for per_day jobs
-    if (job.jobType === 'per_day') {
-      job.workLog = generateWorkLog(
-        job.startDate,
-        job.numberOfDays,
-        job.workingDays,
-        job.wage
-      );
-    }
+  // Generate daily work log for per_day jobs
+  if (job.jobType === 'per_day') {
+    job.workLog = generateWorkLog(
+      job.startDate,
+      job.numberOfDays,
+      job.workingDays,
+      job.wage
+    );
+  }
 
-    await job.save();
+  await job.save();
 
-    emitToUser(getIo(req), job.worker, 'bookingConfirmed', {
-      jobId: job._id, jobTitle: job.title,
-      employerName: req.user.name,
-      startDate: job.startDate,
-      jobType: job.jobType,
-      ...(job.jobType === 'per_day' ? {
-        numberOfDays: job.numberOfDays,
-        endDate:      job.endDate,
-        reportTime:   job.reportTime,
-        workShift:    job.workShift,
-        workingDays:  job.workingDays,
-      } : {
-        arrivalTime:    job.arrivalTime,
-        estimatedHours: job.estimatedHours,
-      }),
-    });
+  emitToUser(getIo(req), job.worker, 'bookingConfirmed', {
+    jobId: job._id, jobTitle: job.title,
+    employerName: req.user.name,
+    startDate: job.startDate,
+    jobType: job.jobType,
+    ...(job.jobType === 'per_day' ? {
+      numberOfDays: job.numberOfDays,
+      endDate:      job.endDate,
+      reportTime:   job.reportTime,
+      workShift:    job.workShift,
+      workingDays:  job.workingDays,
+    } : {
+      arrivalTime:    job.arrivalTime,
+      estimatedHours: job.estimatedHours,
+    }),
+  });
 
-    res.json({ success: true, message: 'Booking confirmed', job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id, workerId: job.worker }, 'booking confirmed');
+  res.json({ success: true, message: 'Booking confirmed', job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // WORKER: Mark Arrived  [per_day + per_hour]
 // ─────────────────────────────────────────────────────────────────────────────
-exports.markArrived = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (!job.worker || job.worker.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.status !== JOB_STATUS.BOOKING_CONFIRMED && job.status !== JOB_STATUS.WORK_IN_PROGRESS)
-      return res.status(400).json({ success: false, message: 'Job not ready for arrival marking' });
+exports.markArrived = asyncHandler(async (req, res) => {
+  const job = req.job;
+  if (job.status !== JOB_STATUS.BOOKING_CONFIRMED && job.status !== JOB_STATUS.WORK_IN_PROGRESS)
+    throw new AppError(400, 'Job not ready for arrival marking');
 
-    const now = new Date();
+  const now = new Date();
 
-    if (job.jobType === 'per_day') {
-      const todayLog = getTodayLog(job);
-      if (!todayLog) return res.status(400).json({ success: false, message: 'No work scheduled for today' });
-      if (todayLog.arrivedAt) return res.status(400).json({ success: false, message: 'Already marked arrived today' });
+  if (job.jobType === 'per_day') {
+    const todayLog = getTodayLog(job);
+    if (!todayLog) throw new AppError(400, 'No work scheduled for today');
+    if (todayLog.arrivedAt) throw new AppError(400, 'Already marked arrived today');
 
-      todayLog.arrivedAt = now;
-      todayLog.dayStatus = 'in_progress';
+    todayLog.arrivedAt = now;
+    todayLog.dayStatus = 'in_progress';
 
-      // Set auto-confirm timer message (actual auto-confirm handled by cron or re-check)
-      job.status    = JOB_STATUS.ARRIVED;
-      job.arrivedAt = job.arrivedAt || now; // first arrival only
-    } else {
-      // per_hour
-      job.timeLog.onTheWayAt = job.timeLog.onTheWayAt || now;
-      job.status             = JOB_STATUS.ARRIVED;
-      job.arrivedAt          = now;
-    }
+    // Set auto-confirm timer message (actual auto-confirm handled by cron or re-check)
+    job.status    = JOB_STATUS.ARRIVED;
+    job.arrivedAt = job.arrivedAt || now; // first arrival only
+  } else {
+    // per_hour
+    job.timeLog.onTheWayAt = job.timeLog.onTheWayAt || now;
+    job.status             = JOB_STATUS.ARRIVED;
+    job.arrivedAt          = now;
+  }
 
-    await job.save();
+  await job.save();
 
-    // Notify employer — they have 30 min to confirm (or it auto-confirms)
-    emitToUser(getIo(req), job.employer, 'workerArrived', {
-      jobId: job._id, jobTitle: job.title,
-      workerName: req.user.name, arrivedAt: now,
-      message: 'Worker has arrived. Please confirm or it will auto-confirm in 30 minutes.',
-    });
+  // Notify employer — they have 30 min to confirm (or it auto-confirms)
+  emitToUser(getIo(req), job.employer, 'workerArrived', {
+    jobId: job._id, jobTitle: job.title,
+    workerName: req.user.name, arrivedAt: now,
+    message: 'Worker has arrived. Please confirm or it will auto-confirm in 30 minutes.',
+  });
 
-    res.json({ success: true, message: 'Arrival marked successfully', job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id, workerId: req.user._id }, 'worker arrived');
+  res.json({ success: true, message: 'Arrival marked successfully', job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // EMPLOYER: Confirm Arrival  [per_day]
 // ─────────────────────────────────────────────────────────────────────────────
-exports.confirmArrival = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (job.employer.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.status !== JOB_STATUS.ARRIVED)
-      return res.status(400).json({ success: false, message: 'Worker has not marked arrival yet' });
+exports.confirmArrival = asyncHandler(async (req, res) => {
+  const job = req.job;
+  if (job.status !== JOB_STATUS.ARRIVED)
+    throw new AppError(400, 'Worker has not marked arrival yet');
 
-    const todayLog = getTodayLog(job);
-    if (!todayLog) return res.status(400).json({ success: false, message: 'No log entry for today' });
+  const todayLog = getTodayLog(job);
+  if (!todayLog) throw new AppError(400, 'No log entry for today');
 
-    const now = new Date();
-    todayLog.arrivalConfirmed   = true;
-    todayLog.arrivalConfirmedAt = now;
-    todayLog.dayStatus          = 'in_progress';
-    job.status = JOB_STATUS.WORK_IN_PROGRESS;
-    job.workStartedAt = job.workStartedAt || now;
-    await job.save();
+  const now = new Date();
+  todayLog.arrivalConfirmed   = true;
+  todayLog.arrivalConfirmedAt = now;
+  todayLog.dayStatus          = 'in_progress';
+  job.status = JOB_STATUS.WORK_IN_PROGRESS;
+  job.workStartedAt = job.workStartedAt || now;
+  await job.save();
 
-    emitToUser(getIo(req), job.worker, 'arrivalConfirmed', {
-      jobId: job._id, jobTitle: job.title, confirmedAt: now,
-    });
+  emitToUser(getIo(req), job.worker, 'arrivalConfirmed', {
+    jobId: job._id, jobTitle: job.title, confirmedAt: now,
+  });
 
-    res.json({ success: true, message: 'Arrival confirmed. Work in progress.', job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  res.json({ success: true, message: 'Arrival confirmed. Work in progress.', job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // EMPLOYER: Mark Day Complete + Release Daily Pay  [per_day]
 // ─────────────────────────────────────────────────────────────────────────────
-exports.logDayComplete = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (job.employer.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.status !== JOB_STATUS.WORK_IN_PROGRESS)
-      return res.status(400).json({ success: false, message: 'Job is not in progress' });
-    if (job.jobType !== 'per_day')
-      return res.status(400).json({ success: false, message: 'Day logging is only for per-day jobs' });
+exports.logDayComplete = asyncHandler(async (req, res) => {
+  const job = req.job;
+  if (job.status !== JOB_STATUS.WORK_IN_PROGRESS)
+    throw new AppError(400, 'Job is not in progress');
+  if (job.jobType !== 'per_day')
+    throw new AppError(400, 'Day logging is only for per-day jobs');
 
-    const todayLog = getTodayLog(job);
-    if (!todayLog) return res.status(400).json({ success: false, message: 'No log for today' });
-    if (todayLog.dayCompleted) return res.status(400).json({ success: false, message: 'Today already logged' });
-    if (!todayLog.arrivalConfirmed)
-      return res.status(400).json({ success: false, message: 'Arrival not confirmed yet' });
+  const todayLog = getTodayLog(job);
+  if (!todayLog) throw new AppError(400, 'No log for today');
+  if (todayLog.dayCompleted) throw new AppError(400, 'Today already logged');
+  if (!todayLog.arrivalConfirmed)
+    throw new AppError(400, 'Arrival not confirmed yet');
 
-    const now = new Date();
+  const now = new Date();
 
-    // Validate the released pay amount against the agreed wage (audit §11.4):
-    // the employer must pay at least the agreed daily wage for a completed day.
-    // Paying more (bonus) is a legitimate employer choice; underpaying is not.
-    let payAmount;
-    const inputPay = req.body.payAmount;
-    if (inputPay !== undefined && inputPay !== null && inputPay !== '') {
-      payAmount = Number(inputPay);
-      if (!Number.isFinite(payAmount) || payAmount <= 0)
-        return res.status(400).json({ success: false, message: 'payAmount must be a positive number' });
-      if (payAmount < job.wage)
-        return res.status(400).json({
-          success: false,
-          message: `payAmount (₹${payAmount}) cannot be less than the agreed wage (₹${job.wage})`,
-        });
-    } else {
-      payAmount = todayLog.payAmount || job.wage;
-    }
+  // Validate the released pay amount against the agreed wage (audit §11.4):
+  // the employer must pay at least the agreed daily wage for a completed day.
+  // Paying more (bonus) is a legitimate employer choice; underpaying is not.
+  let payAmount;
+  const inputPay = req.body.payAmount;
+  if (inputPay !== undefined && inputPay !== null && inputPay !== '') {
+    payAmount = Number(inputPay);
     if (!Number.isFinite(payAmount) || payAmount <= 0)
-      return res.status(400).json({ success: false, message: 'No valid pay amount available for this day' });
+      throw new AppError(400, 'payAmount must be a positive number');
+    if (payAmount < job.wage)
+      throw new AppError(400, `payAmount (₹${payAmount}) cannot be less than the agreed wage (₹${job.wage})`);
+  } else {
+    payAmount = todayLog.payAmount || job.wage;
+  }
+  if (!Number.isFinite(payAmount) || payAmount <= 0)
+    throw new AppError(400, 'No valid pay amount available for this day');
 
-    todayLog.dayCompleted      = true;
-    todayLog.dayCompletedAt    = now;
-    todayLog.payAmount         = payAmount;
-    todayLog.paymentReleased   = true;
-    todayLog.paymentReleasedAt = now;
-    todayLog.dayStatus         = 'completed';
+  todayLog.dayCompleted      = true;
+  todayLog.dayCompletedAt    = now;
+  todayLog.payAmount         = payAmount;
+  todayLog.paymentReleased   = true;
+  todayLog.paymentReleasedAt = now;
+  todayLog.dayStatus         = 'completed';
 
-    // Check if this is the final day
-    const allDaysCount   = job.workLog.length;
-    const completedCount = job.workLog.filter(l => l.dayCompleted).length;
-    const isFinalDay     = completedCount >= allDaysCount;
+  // Check if this is the final day
+  const allDaysCount   = job.workLog.length;
+  const completedCount = job.workLog.filter(l => l.dayCompleted).length;
+  const isFinalDay     = completedCount >= allDaysCount;
 
-    if (isFinalDay) {
-      job.status           = JOB_STATUS.WORK_DONE;
-      job.workCompletedAt  = now;
-    }
-    // Keep status as WORK_IN_PROGRESS for non-final days (next morning worker marks arrived again)
+  if (isFinalDay) {
+    job.status           = JOB_STATUS.WORK_DONE;
+    job.workCompletedAt  = now;
+  }
+  // Keep status as WORK_IN_PROGRESS for non-final days (next morning worker marks arrived again)
 
-    await job.save();
+  await job.save();
 
-    emitToUser(getIo(req), job.worker, 'dailyPayReleased', {
-      jobId: job._id, jobTitle: job.title,
-      payAmount, isFinalDay,
-      message: isFinalDay
-        ? `Day ${completedCount} (final day) complete. ₹${payAmount} released.`
-        : `Day ${completedCount} of ${allDaysCount} complete. ₹${payAmount} released.`,
-    });
+  emitToUser(getIo(req), job.worker, 'dailyPayReleased', {
+    jobId: job._id, jobTitle: job.title,
+    payAmount, isFinalDay,
+    message: isFinalDay
+      ? `Day ${completedCount} (final day) complete. ₹${payAmount} released.`
+      : `Day ${completedCount} of ${allDaysCount} complete. ₹${payAmount} released.`,
+  });
 
-    res.json({
-      success: true,
-      message: isFinalDay
-        ? `Final day logged. ₹${payAmount} released. Waiting for worker confirmation.`
-        : `Day ${completedCount} of ${allDaysCount} logged. ₹${payAmount} released.`,
-      job, isFinalDay,
-    });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id, payAmount, isFinalDay }, 'day complete / pay released');
+  res.json({
+    success: true,
+    message: isFinalDay
+      ? `Final day logged. ₹${payAmount} released. Waiting for worker confirmation.`
+      : `Day ${completedCount} of ${allDaysCount} logged. ₹${payAmount} released.`,
+    job, isFinalDay,
+  });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // WORKER: Confirm Daily Payment Received  [per_day]
 // ─────────────────────────────────────────────────────────────────────────────
-exports.confirmDailyPayReceived = async (req, res) => {
-  try {
-    const { dayLogId } = req.params;
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (!job.worker || job.worker.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.jobType !== 'per_day')
-      return res.status(400).json({ success: false, message: 'Only for per-day jobs' });
+exports.confirmDailyPayReceived = asyncHandler(async (req, res) => {
+  const { dayLogId } = req.params;
+  const job = req.job;
+  if (job.jobType !== 'per_day')
+    throw new AppError(400, 'Only for per-day jobs');
 
-    const logEntry = job.workLog.id(dayLogId);
-    if (!logEntry)
-      return res.status(404).json({ success: false, message: 'Day log entry not found' });
-    if (!logEntry.paymentReleased)
-      return res.status(400).json({ success: false, message: 'Payment not released yet by employer' });
-    if (logEntry.paymentConfirmed)
-      return res.status(400).json({ success: false, message: 'Already confirmed' });
+  const logEntry = job.workLog.id(dayLogId);
+  if (!logEntry)
+    throw new AppError(404, 'Day log entry not found');
+  if (!logEntry.paymentReleased)
+    throw new AppError(400, 'Payment not released yet by employer');
+  if (logEntry.paymentConfirmed)
+    throw new AppError(400, 'Already confirmed');
 
-    const now = new Date();
-    logEntry.paymentConfirmed   = true;
-    logEntry.paymentConfirmedAt = now;
-    logEntry.dayStatus          = 'paid';
+  const now = new Date();
+  logEntry.paymentConfirmed   = true;
+  logEntry.paymentConfirmedAt = now;
+  logEntry.dayStatus          = 'paid';
 
-    // Update totals
-    job.totalAmountPaid += logEntry.payAmount;
-    job.totalDaysLogged += 1;
+  // Update totals
+  job.totalAmountPaid += logEntry.payAmount;
+  job.totalDaysLogged += 1;
 
-    // Check if all days are paid — close the job
-    const allPaid = job.workLog.every(l => l.paymentConfirmed || l.dayStatus === 'absent');
-    if (allPaid) {
-      job.status                      = JOB_STATUS.COMPLETED;
-      job.paymentConfirmedByWorker    = true;
-      job.paymentConfirmedByEmployer  = true;
-      await updateHonourScore(job.employer, 'employer', 'TIMELY_PAYMENT');
-      await updateHonourScore(req.user._id, 'worker',   'JOB_COMPLETED');
-      await Promise.all([
-        Employer.findByIdAndUpdate(job.employer, { $inc: { completedJobs: 1, activeJobs: -1 } }),
-        Worker.findByIdAndUpdate(req.user._id,   { $inc: { completedJobs: 1 } }),
-      ]);
-    }
+  // Check if all days are paid — close the job
+  const allPaid = job.workLog.every(l => l.paymentConfirmed || l.dayStatus === 'absent');
+  if (allPaid) {
+    job.status                      = JOB_STATUS.COMPLETED;
+    job.paymentConfirmedByWorker    = true;
+    job.paymentConfirmedByEmployer  = true;
+    await updateHonourScore(job.employer, 'employer', 'TIMELY_PAYMENT');
+    await updateHonourScore(req.user._id, 'worker',   'JOB_COMPLETED');
+    await Promise.all([
+      Employer.findByIdAndUpdate(job.employer, { $inc: { completedJobs: 1 } }),
+      Worker.findByIdAndUpdate(req.user._id,   { $inc: { completedJobs: 1 } }),
+      decrementActiveJobs(job.employer),
+    ]);
+  }
 
-    await job.save();
+  await job.save();
 
-    emitToUser(getIo(req), job.employer, 'dailyPayConfirmed', {
-      jobId: job._id, jobTitle: job.title,
-      dayLogId, workerName: req.user.name,
-      totalPaid: job.totalAmountPaid,
-      isCompleted: allPaid,
-    });
+  emitToUser(getIo(req), job.employer, 'dailyPayConfirmed', {
+    jobId: job._id, jobTitle: job.title,
+    dayLogId, workerName: req.user.name,
+    totalPaid: job.totalAmountPaid,
+    isCompleted: allPaid,
+  });
 
-    res.json({
-      success: true,
-      message: allPaid
-        ? 'All days paid. Job completed!'
-        : `Day payment confirmed. Total paid: ₹${job.totalAmountPaid}`,
-      job, isCompleted: allPaid,
-    });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id, isCompleted: allPaid }, 'daily pay confirmed');
+  res.json({
+    success: true,
+    message: allPaid
+      ? 'All days paid. Job completed!'
+      : `Day payment confirmed. Total paid: ₹${job.totalAmountPaid}`,
+    job, isCompleted: allPaid,
+  });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PER HOUR — Worker: Mark On The Way
 // ─────────────────────────────────────────────────────────────────────────────
-exports.markOnTheWay = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (!job.worker || job.worker.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.jobType !== 'per_hour')
-      return res.status(400).json({ success: false, message: 'Only for per-hour jobs' });
-    if (job.status !== JOB_STATUS.BOOKING_CONFIRMED)
-      return res.status(400).json({ success: false, message: 'Booking not confirmed yet' });
+exports.markOnTheWay = asyncHandler(async (req, res) => {
+  const job = req.job;
+  if (job.jobType !== 'per_hour')
+    throw new AppError(400, 'Only for per-hour jobs');
+  if (job.status !== JOB_STATUS.BOOKING_CONFIRMED)
+    throw new AppError(400, 'Booking not confirmed yet');
 
-    job.timeLog.onTheWayAt = new Date();
-    await job.save();
+  job.timeLog.onTheWayAt = new Date();
+  await job.save();
 
-    emitToUser(getIo(req), job.employer, 'workerOnTheWay', {
-      jobId: job._id, jobTitle: job.title,
-      workerName: req.user.name, onTheWayAt: job.timeLog.onTheWayAt,
-    });
+  emitToUser(getIo(req), job.employer, 'workerOnTheWay', {
+    jobId: job._id, jobTitle: job.title,
+    workerName: req.user.name, onTheWayAt: job.timeLog.onTheWayAt,
+  });
 
-    res.json({ success: true, message: 'Employer notified you are on the way', job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  res.json({ success: true, message: 'Employer notified you are on the way', job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PER HOUR — Worker: Start Work (clock in)
 // ─────────────────────────────────────────────────────────────────────────────
-exports.startHourlyWork = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (!job.worker || job.worker.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.jobType !== 'per_hour')
-      return res.status(400).json({ success: false, message: 'Only for per-hour jobs' });
-    if (![JOB_STATUS.BOOKING_CONFIRMED, JOB_STATUS.ARRIVED].includes(job.status))
-      return res.status(400).json({ success: false, message: 'Cannot start work yet' });
+exports.startHourlyWork = asyncHandler(async (req, res) => {
+  const job = req.job;
+  if (job.jobType !== 'per_hour')
+    throw new AppError(400, 'Only for per-hour jobs');
+  if (![JOB_STATUS.BOOKING_CONFIRMED, JOB_STATUS.ARRIVED].includes(job.status))
+    throw new AppError(400, 'Cannot start work yet');
 
-    const now = new Date();
-    job.status             = JOB_STATUS.WORK_IN_PROGRESS;
-    job.workStartedAt      = now;
-    job.arrivedAt          = job.arrivedAt || now;
-    job.timeLog.startedAt  = now;
-    await job.save();
+  const now = new Date();
+  job.status             = JOB_STATUS.WORK_IN_PROGRESS;
+  job.workStartedAt      = now;
+  job.arrivedAt          = job.arrivedAt || now;
+  job.timeLog.startedAt  = now;
+  await job.save();
 
-    emitToUser(getIo(req), job.employer, 'hourlyWorkStarted', {
-      jobId: job._id, jobTitle: job.title,
-      workerName: req.user.name, startedAt: now,
-    });
+  emitToUser(getIo(req), job.employer, 'hourlyWorkStarted', {
+    jobId: job._id, jobTitle: job.title,
+    workerName: req.user.name, startedAt: now,
+  });
 
-    res.json({ success: true, message: 'Work started. Clock running.', job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id, workerId: req.user._id }, 'hourly work started');
+  res.json({ success: true, message: 'Work started. Clock running.', job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PER HOUR — Worker: Complete Work (clock out)
 // ─────────────────────────────────────────────────────────────────────────────
-exports.completeHourlyWork = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (!job.worker || job.worker.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.jobType !== 'per_hour')
-      return res.status(400).json({ success: false, message: 'Only for per-hour jobs' });
-    if (job.status !== JOB_STATUS.WORK_IN_PROGRESS)
-      return res.status(400).json({ success: false, message: 'Work not started yet' });
-    if (!job.timeLog.startedAt)
-      return res.status(400).json({ success: false, message: 'Clock-in not recorded' });
+exports.completeHourlyWork = asyncHandler(async (req, res) => {
+  const job = req.job;
+  if (job.jobType !== 'per_hour')
+    throw new AppError(400, 'Only for per-hour jobs');
+  if (job.status !== JOB_STATUS.WORK_IN_PROGRESS)
+    throw new AppError(400, 'Work not started yet');
+  if (!job.timeLog.startedAt)
+    throw new AppError(400, 'Clock-in not recorded');
 
-    const now          = new Date();
-    const diffMs       = now - new Date(job.timeLog.startedAt);
-    const actualHours  = parseFloat((diffMs / (1000 * 60 * 60)).toFixed(2));
-    const totalAmount  = parseFloat((actualHours * job.wage).toFixed(2));
+  const now          = new Date();
+  const diffMs       = now - new Date(job.timeLog.startedAt);
+  const actualHours  = parseFloat((diffMs / (1000 * 60 * 60)).toFixed(2));
+  const totalAmount  = parseFloat((actualHours * job.wage).toFixed(2));
 
-    job.status               = JOB_STATUS.WORK_DONE;
-    job.workCompletedAt      = now;
-    job.timeLog.completedAt  = now;
-    job.timeLog.totalAmount  = totalAmount;
-    await job.save();
+  job.status               = JOB_STATUS.WORK_DONE;
+  job.workCompletedAt      = now;
+  job.timeLog.completedAt  = now;
+  job.timeLog.totalAmount  = totalAmount;
+  await job.save();
 
-    emitToUser(getIo(req), job.employer, 'hourlyWorkDone', {
-      jobId:       job._id,
-      jobTitle:    job.title,
-      workerName:  req.user.name,
-      startedAt:   job.timeLog.startedAt,
-      completedAt: now,
-      actualHours,
-      totalAmount,
-      message:     `Work done. ${actualHours} hrs × ₹${job.wage}/hr = ₹${totalAmount}. Please approve.`,
-    });
+  emitToUser(getIo(req), job.employer, 'hourlyWorkDone', {
+    jobId:       job._id,
+    jobTitle:    job.title,
+    workerName:  req.user.name,
+    startedAt:   job.timeLog.startedAt,
+    completedAt: now,
+    actualHours,
+    totalAmount,
+    message:     `Work done. ${actualHours} hrs × ₹${job.wage}/hr = ₹${totalAmount}. Please approve.`,
+  });
 
-    res.json({ success: true, message: `Work done. ${actualHours} hrs. Total: ₹${totalAmount}`, job, actualHours, totalAmount });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id, actualHours, totalAmount }, 'hourly work done');
+  res.json({ success: true, message: `Work done. ${actualHours} hrs. Total: ₹${totalAmount}`, job, actualHours, totalAmount });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PER HOUR — Employer: Approve Hours + Release Payment
 // ─────────────────────────────────────────────────────────────────────────────
-exports.approveAndPayHourly = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (job.employer.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.jobType !== 'per_hour')
-      return res.status(400).json({ success: false, message: 'Only for per-hour jobs' });
-    if (job.status !== JOB_STATUS.WORK_DONE)
-      return res.status(400).json({ success: false, message: 'Work not marked done yet' });
+exports.approveAndPayHourly = asyncHandler(async (req, res) => {
+  const job = req.job;
+  if (job.jobType !== 'per_hour')
+    throw new AppError(400, 'Only for per-hour jobs');
+  if (job.status !== JOB_STATUS.WORK_DONE)
+    throw new AppError(400, 'Work not marked done yet');
 
-    // Recorded (clocked) hours from the worker's clock-in / clock-out
-    const clockedHours = parseFloat(
-      ((new Date(job.timeLog.completedAt) - new Date(job.timeLog.startedAt)) / (1000 * 60 * 60)).toFixed(2)
-    );
+  // Recorded (clocked) hours from the worker's clock-in / clock-out
+  const clockedHours = parseFloat(
+    ((new Date(job.timeLog.completedAt) - new Date(job.timeLog.startedAt)) / (1000 * 60 * 60)).toFixed(2)
+  );
 
-    // Employer can adjust the hours, but only within the existing
-    // HOUR_ADJUSTMENT_THRESHOLD around the recorded time (audit §11.4 —
-    // the threshold existed in lifecyclePolicies.js but was never enforced).
-    let approvedHours;
-    const inputHours = req.body.approvedHours;
-    if (inputHours !== undefined && inputHours !== null && inputHours !== '') {
-      approvedHours = Number(inputHours);
-      if (!Number.isFinite(approvedHours) || approvedHours <= 0)
-        return res.status(400).json({ success: false, message: 'approvedHours must be a positive number' });
-      if (Math.abs(approvedHours - clockedHours) > POLICIES.HOUR_ADJUSTMENT_THRESHOLD + 1e-9)
-        return res.status(400).json({
-          success: false,
-          message: `approvedHours (${approvedHours}) cannot differ from the recorded ${clockedHours} hrs by more than ${POLICIES.HOUR_ADJUSTMENT_THRESHOLD} hour(s). Raise a dispute for larger adjustments.`,
-        });
-    } else {
-      approvedHours = clockedHours;
-    }
-    const totalAmount    = parseFloat((approvedHours * job.wage).toFixed(2));
+  // Employer can adjust the hours, but only within the existing
+  // HOUR_ADJUSTMENT_THRESHOLD around the recorded time (audit §11.4 — the
+  // threshold existed in lifecyclePolicies.js but was never enforced).
+  let approvedHours;
+  const inputHours = req.body.approvedHours;
+  if (inputHours !== undefined && inputHours !== null && inputHours !== '') {
+    approvedHours = Number(inputHours);
+    if (!Number.isFinite(approvedHours) || approvedHours <= 0)
+      throw new AppError(400, 'approvedHours must be a positive number');
+    if (Math.abs(approvedHours - clockedHours) > POLICIES.HOUR_ADJUSTMENT_THRESHOLD + 1e-9)
+      throw new AppError(400, `approvedHours (${approvedHours}) cannot differ from the recorded ${clockedHours} hrs by more than ${POLICIES.HOUR_ADJUSTMENT_THRESHOLD} hour(s). Raise a dispute for larger adjustments.`);
+  } else {
+    approvedHours = clockedHours;
+  }
+  const totalAmount    = parseFloat((approvedHours * job.wage).toFixed(2));
 
-    job.status                        = JOB_STATUS.PAYMENT_PENDING;
-    job.paymentConfirmedByEmployer    = true;
-    job.timeLog.approvedHours         = approvedHours;
-    job.timeLog.totalAmount           = totalAmount;
-    await job.save();
+  job.status                        = JOB_STATUS.PAYMENT_PENDING;
+  job.paymentConfirmedByEmployer    = true;
+  job.timeLog.approvedHours         = approvedHours;
+  job.timeLog.totalAmount           = totalAmount;
+  await job.save();
 
-    emitToUser(getIo(req), job.worker, 'hourlyPaymentReleased', {
-      jobId:         job._id,
-      jobTitle:      job.title,
-      approvedHours,
-      totalAmount,
-      paymentMode:   job.paymentMode,
-      message:       `₹${totalAmount} released for ${approvedHours} hrs via ${job.paymentMode}. Please confirm receipt.`,
-    });
+  emitToUser(getIo(req), job.worker, 'hourlyPaymentReleased', {
+    jobId:         job._id,
+    jobTitle:      job.title,
+    approvedHours,
+    totalAmount,
+    paymentMode:   job.paymentMode,
+    message:       `₹${totalAmount} released for ${approvedHours} hrs via ${job.paymentMode}. Please confirm receipt.`,
+  });
 
-    res.json({ success: true, message: `₹${totalAmount} released. Waiting for worker confirmation.`, job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id, approvedHours, totalAmount }, 'hourly pay released');
+  res.json({ success: true, message: `₹${totalAmount} released. Waiting for worker confirmation.`, job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PER HOUR — Worker: Confirm Payment Received
 // ─────────────────────────────────────────────────────────────────────────────
-exports.confirmHourlyPayReceived = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (!job.worker || job.worker.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
-    if (job.jobType !== 'per_hour')
-      return res.status(400).json({ success: false, message: 'Only for per-hour jobs' });
-    if (!job.paymentConfirmedByEmployer)
-      return res.status(400).json({ success: false, message: 'Payment not released yet' });
+exports.confirmHourlyPayReceived = asyncHandler(async (req, res) => {
+  const job = req.job;
+  if (job.jobType !== 'per_hour')
+    throw new AppError(400, 'Only for per-hour jobs');
+  if (!job.paymentConfirmedByEmployer)
+    throw new AppError(400, 'Payment not released yet');
 
-    job.status                     = JOB_STATUS.COMPLETED;
-    job.paymentConfirmedByWorker   = true;
-    job.totalAmountPaid            = job.timeLog.totalAmount;
+  job.status                     = JOB_STATUS.COMPLETED;
+  job.paymentConfirmedByWorker   = true;
+  job.totalAmountPaid            = job.timeLog.totalAmount;
 
-    await updateHonourScore(job.employer, 'employer', 'TIMELY_PAYMENT');
-    await updateHonourScore(req.user._id, 'worker',   'JOB_COMPLETED');
-    await Promise.all([
-      Employer.findByIdAndUpdate(job.employer, { $inc: { completedJobs: 1, activeJobs: -1 } }),
-      Worker.findByIdAndUpdate(req.user._id,   { $inc: { completedJobs: 1 } }),
-    ]);
-    await job.save();
+  await updateHonourScore(job.employer, 'employer', 'TIMELY_PAYMENT');
+  await updateHonourScore(req.user._id, 'worker',   'JOB_COMPLETED');
+  await Promise.all([
+    Employer.findByIdAndUpdate(job.employer, { $inc: { completedJobs: 1 } }),
+    Worker.findByIdAndUpdate(req.user._id,   { $inc: { completedJobs: 1 } }),
+    decrementActiveJobs(job.employer),
+  ]);
+  await job.save();
 
-    emitToUser(getIo(req), job.employer, 'paymentReceived', {
-      jobId: job._id, jobTitle: job.title,
-      workerName: req.user.name, isCompleted: true,
-      totalAmount: job.timeLog.totalAmount,
-    });
+  emitToUser(getIo(req), job.employer, 'paymentReceived', {
+    jobId: job._id, jobTitle: job.title,
+    workerName: req.user.name, isCompleted: true,
+    totalAmount: job.timeLog.totalAmount,
+  });
 
-    res.json({ success: true, message: 'Payment confirmed. Job completed!', job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id }, 'job completed (hourly)');
+  res.json({ success: true, message: 'Payment confirmed. Job completed!', job });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GET: Worker's jobs (all or by status)
+// GET: Worker's jobs (all or by status) — projection + optional pagination
 // ─────────────────────────────────────────────────────────────────────────────
-exports.getWorkerJobs = async (req, res) => {
-  try {
-    const { status } = req.query;
-    const query = { worker: req.user._id, isHidden: { $ne: true } };
-    if (status) {
-      const statuses = status.split(',').map(s => s.trim()).filter(Boolean);
-      query.status = statuses.length === 1 ? statuses[0] : { $in: statuses };
-    }
-    const jobs = await Job.find(query)
-      .populate('employer', 'name mobile employerCategoryName honourScore')
-      .sort({ updatedAt: -1 });
-    res.json({ success: true, jobs });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+exports.getWorkerJobs = asyncHandler(async (req, res) => {
+  const { status, page, limit } = req.query;
+  const query = { worker: req.user._id, isHidden: { $ne: true } };
+  if (status) {
+    const statuses = status.split(',').map(s => s.trim()).filter(Boolean);
+    query.status = statuses.length === 1 ? statuses[0] : { $in: statuses };
+  }
 
-exports.getWorkerRequests = async (req, res) => {
-  try {
-    const requests = await JobRequest.find({
-      worker: req.user._id, status: 'PENDING', expiresAt: { $gt: new Date() }
-    }).populate({ path: 'job', populate: { path: 'employer', select: 'name mobile employerCategoryName honourScore' } })
-      .sort({ createdAt: -1 });
-    res.json({ success: true, requests });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  const parsedPage  = Math.max(1, parseInt(page, 10) || 1);
+  const parsedLimit = parseInt(limit, 10);
+
+  let jobsQuery = Job.find(query)
+    .select(JOB_LIST_PROJECTION)
+    .populate('employer', 'name mobile employerCategoryName honourScore')
+    .sort({ updatedAt: -1 });
+
+  // Pagination is opt-in (backward compatible): without `limit`, the full list
+  // is returned exactly as before; with `limit`, a page + totals are returned.
+  let total = null;
+  if (Number.isInteger(parsedLimit) && parsedLimit > 0) {
+    total = await Job.countDocuments(query);
+    jobsQuery = jobsQuery.skip((parsedPage - 1) * parsedLimit).limit(parsedLimit);
+  }
+
+  const jobs = await jobsQuery;
+  const payload = { success: true, jobs };
+  if (total !== null) {
+    payload.total = total;
+    payload.page  = parsedPage;
+    payload.pages = Math.ceil(total / parsedLimit);
+  }
+  res.json(payload);
+});
+
+exports.getWorkerRequests = asyncHandler(async (req, res) => {
+  const requests = await JobRequest.find({
+    worker: req.user._id, status: 'PENDING', expiresAt: { $gt: new Date() }
+  }).populate({ path: 'job', populate: { path: 'employer', select: 'name mobile employerCategoryName honourScore' } })
+    .sort({ createdAt: -1 });
+  res.json({ success: true, requests });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GET: Employer's jobs
+// GET: Employer's jobs — projection + optional pagination
 // ─────────────────────────────────────────────────────────────────────────────
-exports.getEmployerJobs = async (req, res) => {
-  try {
-    const { status } = req.query;
-    const query = { employer: req.user._id, isHidden: { $ne: true } };
-    if (status) {
-      const statuses = status.split(',').map(s => s.trim()).filter(Boolean);
-      query.status = statuses.length === 1 ? statuses[0] : { $in: statuses };
-    }
-    const jobs = await Job.find(query)
-      .populate('worker', 'name mobile workerTypeName honourScore')
-      .sort({ updatedAt: -1 });
-    res.json({ success: true, jobs });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+exports.getEmployerJobs = asyncHandler(async (req, res) => {
+  const { status, page, limit } = req.query;
+  const query = { employer: req.user._id, isHidden: { $ne: true } };
+  if (status) {
+    const statuses = status.split(',').map(s => s.trim()).filter(Boolean);
+    query.status = statuses.length === 1 ? statuses[0] : { $in: statuses };
+  }
+
+  const parsedPage  = Math.max(1, parseInt(page, 10) || 1);
+  const parsedLimit = parseInt(limit, 10);
+
+  let jobsQuery = Job.find(query)
+    .select(JOB_LIST_PROJECTION)
+    .populate('worker', 'name mobile workerTypeName honourScore')
+    .sort({ updatedAt: -1 });
+
+  let total = null;
+  if (Number.isInteger(parsedLimit) && parsedLimit > 0) {
+    total = await Job.countDocuments(query);
+    jobsQuery = jobsQuery.skip((parsedPage - 1) * parsedLimit).limit(parsedLimit);
+  }
+
+  const jobs = await jobsQuery;
+  const payload = { success: true, jobs };
+  if (total !== null) {
+    payload.total = total;
+    payload.page  = parsedPage;
+    payload.pages = Math.ceil(total / parsedLimit);
+  }
+  res.json(payload);
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET: Search workers
 // ─────────────────────────────────────────────────────────────────────────────
-exports.searchWorkers = async (req, res) => {
-  try {
-    const { workerType, pincode, page = 1, limit = 10 } = req.query;
-    const query = {
-      availabilityStatus: true, status: 'approved',
-      isActive: true, isDeleted: { $ne: true }
-    };
-    // Escape user input before regex construction (audit S7) — search stays a
-    // literal substring match and cannot be used as a ReDoS vector.
-    if (workerType) query.workerTypeName = { $regex: escapeRegExp(workerType), $options: 'i' };
-    if (pincode)    query.pincode        = pincode;
-    const [workers, total] = await Promise.all([
-      Worker.find(query)
-        .select('name workerTypeName experience honourScore pincode address block district availabilityStatus')
-        .sort({ honourScore: -1 })
-        .skip((page - 1) * limit)
-        .limit(parseInt(limit)),
-      Worker.countDocuments(query),
-    ]);
-    res.json({ success: true, workers, total, page: parseInt(page), pages: Math.ceil(total / limit) });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+exports.searchWorkers = asyncHandler(async (req, res) => {
+  const { workerType, pincode, page = 1, limit = 10 } = req.query;
+  const query = {
+    availabilityStatus: true, status: 'approved',
+    isActive: true, isDeleted: { $ne: true }
+  };
+  // Escape user input before regex construction (audit S7) — search stays a
+  // literal substring match and cannot be used as a ReDoS vector.
+  if (workerType) query.workerTypeName = { $regex: escapeRegExp(workerType), $options: 'i' };
+  if (pincode)    query.pincode        = pincode;
+  const [workers, total] = await Promise.all([
+    Worker.find(query)
+      .select('name workerTypeName experience honourScore pincode address block district availabilityStatus')
+      .sort({ honourScore: -1 })
+      .skip((page - 1) * limit)
+      .limit(parseInt(limit)),
+    Worker.countDocuments(query),
+  ]);
+  res.json({ success: true, workers, total, page: parseInt(page), pages: Math.ceil(total / limit) });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // EMPLOYER: Cancel / Delete Job  [OPEN or REQUEST_SENT only]
 // PATCH /jobs/:jobId/cancel
 // ─────────────────────────────────────────────────────────────────────────────
-exports.cancelJob = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (job.employer.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
+exports.cancelJob = asyncHandler(async (req, res) => {
+  const job = req.job;
 
-    const cancellable = ['OPEN', 'REQUEST_SENT', 'EXPIRED'];
-    if (!cancellable.includes(job.status))
-      return res.status(400).json({
-        success: false,
-        message: `Cannot delete a job with status: ${job.status}. Only OPEN or REQUEST_SENT jobs can be deleted.`,
-      });
+  const cancellable = ['OPEN', 'REQUEST_SENT', 'EXPIRED'];
+  if (!cancellable.includes(job.status))
+    throw new AppError(400, `Cannot delete a job with status: ${job.status}. Only OPEN or REQUEST_SENT jobs can be deleted.`);
 
-    // Capture the pre-cancellation state BEFORE mutating (audit §11.2): the old
-    // code overwrote status first, making the REQUEST_SENT branch below
-    // unreachable — pending requests were never expired and the worker was
-    // never notified, leaving the door open to accept-after-cancel.
-    const wasRequestSent = job.status === JOB_STATUS.REQUEST_SENT;
+  // Capture the pre-cancellation state BEFORE mutating (audit §11.2): the old
+  // code overwrote status first, making the REQUEST_SENT branch below
+  // unreachable — pending requests were never expired and the worker was
+  // never notified, leaving the door open to accept-after-cancel.
+  const wasRequestSent = job.status === JOB_STATUS.REQUEST_SENT;
 
-    // Atomic (audit §11.1): only cancels if the status is still cancellable at
-    // the moment of the write, so cancellation can never overwrite a newer
-    // transition (e.g. the worker's acceptance).
-    const cancelledJob = await Job.findOneAndUpdate(
-      { _id: job._id, status: { $in: cancellable } },
-      {
-        $set: {
-          status: 'CANCELLED',
-          adminNote: (job.adminNote || '') + `\n[CANCELLED BY EMPLOYER] ${new Date().toISOString()}`,
-        },
+  // Atomic (audit §11.1): only cancels if the status is still cancellable at
+  // the moment of the write, so cancellation can never overwrite a newer
+  // transition (e.g. the worker's acceptance).
+  const cancelledJob = await Job.findOneAndUpdate(
+    { _id: job._id, status: { $in: cancellable } },
+    {
+      $set: {
+        status: 'CANCELLED',
+        adminNote: (job.adminNote || '') + `\n[CANCELLED BY EMPLOYER] ${new Date().toISOString()}`,
       },
-      { new: true }
+    },
+    { new: true }
+  );
+  if (!cancelledJob) {
+    const currentJob = await Job.findById(job._id).select('status');
+    throw new AppError(400, `Cannot delete a job with status: ${currentJob?.status}. Only OPEN or REQUEST_SENT jobs can be deleted.`);
+  }
+
+  // NOTE: activeJobs is NOT decremented here — cancellation is only possible
+  // from OPEN / REQUEST_SENT / EXPIRED, none of which are active states, so
+  // the counter was never incremented for these jobs (audit §11.3 / task 2.5).
+
+  // If a request was pending when cancelled, expire it and notify the worker.
+  // Together with the job-status condition in acceptJob, this guarantees a
+  // cancelled job can never be resurrected by accepting an old request.
+  if (wasRequestSent && job.worker) {
+    await JobRequest.updateMany(
+      { job: job._id, status: 'PENDING' },
+      { status: 'EXPIRED' }
     );
-    if (!cancelledJob) {
-      const currentJob = await Job.findById(job._id).select('status');
-      return res.status(400).json({
-        success: false,
-        message: `Cannot delete a job with status: ${currentJob?.status}. Only OPEN or REQUEST_SENT jobs can be deleted.`,
+    const io = req.app.get('io');
+    if (io) {
+      const { emitToUser } = require('../socket/socketHandler');
+      emitToUser(io, job.worker, 'jobCancelled', {
+        jobId: job._id, jobTitle: job.title,
+        message: 'The employer cancelled this job.',
       });
     }
+  }
 
-    // Decrement employer active job count
-    await Employer.findByIdAndUpdate(req.user._id, { $inc: { activeJobs: -1 } });
-
-    // If a request was pending when cancelled, expire it and notify the worker.
-    // Together with the job-status condition in acceptJob, this guarantees a
-    // cancelled job can never be resurrected by accepting an old request.
-    if (wasRequestSent && job.worker) {
-      await JobRequest.updateMany(
-        { job: job._id, status: 'PENDING' },
-        { status: 'EXPIRED' }
-      );
-      const io = req.app.get('io');
-      if (io) {
-        const { emitToUser } = require('../socket/socketHandler');
-        emitToUser(io, job.worker, 'jobCancelled', {
-          jobId: job._id, jobTitle: job.title,
-          message: 'The employer cancelled this job.',
-        });
-      }
-    }
-
-    res.json({ success: true, message: 'Job deleted successfully' });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  logger.info({ jobId: job._id, employerId: req.user._id }, 'job cancelled');
+  res.json({ success: true, message: 'Job deleted successfully' });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // EMPLOYER: Get single job detail
 // GET /jobs/:jobId/detail
 // ─────────────────────────────────────────────────────────────────────────────
-exports.getJobDetail = async (req, res) => {
-  try {
-    const job = await Job.findById(req.params.jobId)
-      .populate('worker',   'name mobile honourScore workerTypeName')
-      .populate('employer', 'name mobile');
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (job.employer._id.toString() !== req.user._id.toString())
-      return res.status(403).json({ success: false, message: 'Not your job' });
+exports.getJobDetail = asyncHandler(async (req, res) => {
+  const job = req.job;
+  await job.populate('worker',   'name mobile honourScore workerTypeName');
+  await job.populate('employer', 'name mobile');
 
-    res.json({ success: true, job });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+  res.json({ success: true, job });
+});

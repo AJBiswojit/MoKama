@@ -16,4 +16,9 @@ const jobRequestSchema = new mongoose.Schema({
   workerNote: { type: String, default: '' }
 }, { timestamps: true });
 
+// Expiry cron hot path (audit §9.2 / §12.2): every 2 minutes the cron queries
+// { status: 'PENDING', expiresAt: { $lt: now } } — index it so it never
+// becomes a collection scan.
+jobRequestSchema.index({ status: 1, expiresAt: 1 });
+
 module.exports = mongoose.model('JobRequest', jobRequestSchema);

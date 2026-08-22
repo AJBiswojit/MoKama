@@ -32,6 +32,8 @@ const morgan        = require('morgan');
 const compression   = require('compression');
 
 const { initSocket } = require('./socket/socketHandler');
+const requestId     = require('./utils/requestId');
+const errorHandler  = require('./middlewares/errorHandler');
 
 // Route imports
 const authRoutes         = require('./routes/auth');
@@ -66,6 +68,7 @@ app.use(cors({
 
 app.use(compression());
 app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
+app.use(requestId);
 app.use(express.json({ limit: '10kb' }));
 app.use(express.urlencoded({ extended: true, limit: '10kb' }));
 app.use(mongoSanitize());
@@ -97,6 +100,9 @@ app.use('/api/geo',          geoRoutes);
 app.use((req, res) => {
   res.status(404).json({ success: false, message: 'Route not found' });
 });
+
+// ─── Global error handler (asyncHandler → AppError → this middleware) ────────
+app.use(errorHandler);
 
 // ─── Create HTTP server and attach Socket.IO ───
 const server = http.createServer(app);
@@ -130,9 +136,12 @@ mongoose.connect(process.env.MONGO_URI)
       console.log(`🚀 MoKama API running on port ${PORT}`);
     });
 
-    // Seed admin after server starts
+    // Seed admin + category defaults after server starts (explicit + awaited —
+    // the previous implicit setTimeout module-load hacks were removed, Phase 2).
     const { seedAdmin } = require('./controllers/adminController');
+    const { seedDefaults } = require('./models/Category');
     await seedAdmin();
+    await seedDefaults();
   })
   .catch(err => {
     console.error('❌ MongoDB connection failed:', err.message);

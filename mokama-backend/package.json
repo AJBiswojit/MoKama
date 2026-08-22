@@ -21,8 +21,10 @@
     "mongoose": "^8.0.3",
     "morgan": "^1.10.0",
     "node-cron": "^3.0.3",
+    "pino": "^10.3.1",
     "socket.io": "^4.8.3",
-    "xss-clean": "^0.1.4"
+    "xss-clean": "^0.1.4",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "jest": "^29.7.0",

@@ -42,6 +42,9 @@ const { logAdminAction }      = require('../utils/adminLog');
 const { clearPendingAction, addTimeline, setPendingAction } = require('../utils/actionOwnership');
 const { sendEmail }           = require('../utils/emailOtp');
 const { POLICIES }            = require('../utils/lifecyclePolicies');
+const AppError                = require('../utils/AppError');
+const asyncHandler            = require('../utils/asyncHandler');
+const { decrementActiveJobs } = require('../utils/activeJobs');
 
 // ─── Apply partial restrictions ───────────────────────────────────────────────
 async function applyDisputeRestrictions(workerId, employerId) {
@@ -113,33 +116,32 @@ async function notify(userId, Model, subject, body) {
 // RAISE DISPUTE
 // POST /jobs/:jobId/dispute
 // ─────────────────────────────────────────────────────────────────────────────
-exports.raiseDispute = async (req, res) => {
-  try {
-    const { reason } = req.body;
-    if (!reason?.trim())
-      return res.status(400).json({ success: false, message: 'Reason is required' });
+exports.raiseDispute = asyncHandler(async (req, res) => {
+  const { reason } = req.body;
+  if (!reason?.trim())
+    throw new AppError(400, 'Reason is required');
 
-    const job = await Job.findById(req.params.jobId);
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
+  const job = await Job.findById(req.params.jobId);
+  if (!job) throw new AppError(404, 'Job not found');
 
-    const isWorker   = job.worker?.toString()   === req.user._id.toString();
-    const isEmployer = job.employer?.toString()  === req.user._id.toString();
-    if (!isWorker && !isEmployer)
-      return res.status(403).json({ success: false, message: 'Not a party to this job' });
+  const isWorker   = job.worker?.toString()   === req.user._id.toString();
+  const isEmployer = job.employer?.toString()  === req.user._id.toString();
+  if (!isWorker && !isEmployer)
+    throw new AppError(403, 'Not a party to this job');
 
-    const allowedStatuses = [
-      JOB_STATUS.ACTIVE,
-      JOB_STATUS.WORK_DONE,
-      'ACTIVE',
-      'WORK_IN_PROGRESS',   // legacy value — backward compat
-      'PAYMENT_PENDING',
-      'ARRIVED',
-    ];
-    if (!allowedStatuses.includes(job.status))
-      return res.status(400).json({ success: false, message: `Cannot dispute a job with status: ${job.status}` });
+  const allowedStatuses = [
+    JOB_STATUS.ACTIVE,
+    JOB_STATUS.WORK_DONE,
+    'ACTIVE',
+    'WORK_IN_PROGRESS',   // legacy value — backward compat
+    'PAYMENT_PENDING',
+    'ARRIVED',
+  ];
+  if (!allowedStatuses.includes(job.status))
+    throw new AppError(400, `Cannot dispute a job with status: ${job.status}`);
 
-    if (job.disputeStatus === DISPUTE_STATUS.RAISED)
-      return res.status(400).json({ success: false, message: 'Dispute already raised' });
+  if (job.disputeStatus === DISPUTE_STATUS.RAISED)
+    throw new AppError(400, 'Dispute already raised');
 
     const raisedBy = isWorker ? 'worker' : 'employer';
     const now      = new Date();
@@ -207,15 +209,13 @@ exports.raiseDispute = async (req, res) => {
       estimatedResolution: '72 hours',
       job,
     });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET ALL DISPUTES  [Admin]
 // GET /disputes?resolved=false&page=1&limit=20
 // ─────────────────────────────────────────────────────────────────────────────
-exports.getDisputes = async (req, res) => {
-  try {
+exports.getDisputes = asyncHandler(async (req, res) => {
     const { resolved = 'false', page = 1, limit = 20, urgent } = req.query;
     const query = { disputeFlag: true };
 
@@ -256,19 +256,17 @@ exports.getDisputes = async (req, res) => {
     });
 
     res.json({ success: true, disputes: enriched, total, page: parseInt(page) });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET SINGLE DISPUTE  [Admin]
 // ─────────────────────────────────────────────────────────────────────────────
-exports.getDisputeDetail = async (req, res) => {
-  try {
+exports.getDisputeDetail = asyncHandler(async (req, res) => {
     const job = await Job.findById(req.params.jobId)
       .populate('worker',   'name mobile honourScore address district completedJobs noShowCount')
       .populate('employer', 'name mobile honourScore employerCategoryName completedJobs');
-    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
-    if (!job.disputeFlag) return res.status(400).json({ success: false, message: 'No dispute on this job' });
+    if (!job) throw new AppError(404, 'Job not found');
+    if (!job.disputeFlag) throw new AppError(400, 'No dispute on this job');
 
     // Offence histories for both parties
     const [workerOffences, employerOffences] = await Promise.all([
@@ -282,8 +280,7 @@ exports.getDisputeDetail = async (req, res) => {
       workerOffenceHistory:   workerOffences,
       employerOffenceHistory: employerOffences,
     });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // RESOLVE DISPUTE  [Admin]
@@ -294,21 +291,20 @@ exports.getDisputeDetail = async (req, res) => {
 // closeAs:    'COMPLETED' | 'CANCELLED'
 // workerPayPercent: 0-100 (for partial payment on neutral)
 // ─────────────────────────────────────────────────────────────────────────────
-exports.resolveDispute = async (req, res) => {
-  try {
+exports.resolveDispute = asyncHandler(async (req, res) => {
     const { resolution, adminNote, closeAs = 'COMPLETED', workerPayPercent } = req.body;
 
     if (!['favour_worker', 'favour_employer', 'neutral'].includes(resolution))
-      return res.status(400).json({ success: false, message: 'Invalid resolution' });
+      throw new AppError(400, 'Invalid resolution');
 
     const job = await Job.findById(req.params.jobId)
       .populate('worker',   'name email')
       .populate('employer', 'name email');
 
-    if (!job)              return res.status(404).json({ success: false, message: 'Job not found' });
-    if (!job.disputeFlag)  return res.status(400).json({ success: false, message: 'No dispute on this job' });
+    if (!job)              throw new AppError(404, 'Job not found');
+    if (!job.disputeFlag)  throw new AppError(400, 'No dispute on this job');
     if (job.disputeStatus === DISPUTE_STATUS.RESOLVED)
-      return res.status(400).json({ success: false, message: 'Already resolved' });
+      throw new AppError(400, 'Already resolved');
 
     const now = new Date();
 
@@ -353,11 +349,12 @@ exports.resolveDispute = async (req, res) => {
 
     if (finalStatus === JOB_STATUS.COMPLETED) {
       await Promise.all([
-        Employer.findByIdAndUpdate(job.employer._id, { $inc: { completedJobs:1, activeJobs:-1 } }),
-        Worker.findByIdAndUpdate(job.worker._id,     { $inc: { completedJobs:1 } }),
+        Employer.findByIdAndUpdate(job.employer._id, { $inc: { completedJobs: 1 } }),
+        Worker.findByIdAndUpdate(job.worker._id,     { $inc: { completedJobs: 1 } }),
+        decrementActiveJobs(job.employer._id),
       ]);
     } else {
-      await Employer.findByIdAndUpdate(job.employer._id, { $inc: { activeJobs:-1 } });
+      await decrementActiveJobs(job.employer._id);
     }
 
     await job.save();
@@ -393,18 +390,16 @@ exports.resolveDispute = async (req, res) => {
       message: `Dispute resolved: ${resolution}. Restrictions lifted. Job ${finalStatus}.`,
       job,
     });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ADMIN OVERRIDE — Lift restrictions manually
 // PATCH /disputes/:userId/lift-restrictions
 // ─────────────────────────────────────────────────────────────────────────────
-exports.adminLiftRestrictions = async (req, res) => {
-  try {
+exports.adminLiftRestrictions = asyncHandler(async (req, res) => {
     const { role, reason } = req.body;
     if (!['worker', 'employer'].includes(role))
-      return res.status(400).json({ success: false, message: 'Invalid role' });
+      throw new AppError(400, 'Invalid role');
 
     const Model = role === 'worker' ? Worker : Employer;
     await Model.findByIdAndUpdate(req.params.userId, {
@@ -419,5 +414,4 @@ exports.adminLiftRestrictions = async (req, res) => {
 
     logAdminAction(req.user, 'RESTRICTIONS_LIFTED', { userId: req.params.userId, role, reason });
     res.json({ success: true, message: `Restrictions lifted for ${role} ${req.params.userId}` });
-  } catch (err) { res.status(500).json({ success: false, message: err.message }); }
-};
+});

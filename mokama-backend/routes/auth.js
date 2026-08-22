@@ -7,6 +7,10 @@ const {
 } = require('../controllers/authController');
 const { protect } = require('../middlewares/auth');
 const rateLimit = require('express-rate-limit');
+const validate = require('../middlewares/validate');
+const {
+  workerRegisterSchema, employerRegisterSchema, verifyOtpSchema, loginSchema, adminLoginSchema,
+} = require('../validators/auth');
 
 // OTP rate limit — 5 per 15 minutes
 const otpLimiter = rateLimit({
@@ -23,19 +27,19 @@ const adminLoginLimiter = rateLimit({
 });
 
 // ── Worker ──
-router.post('/worker/register',      otpLimiter, workerRegister);
-router.post('/worker/verify-otp',    workerVerifyOTP);
-router.post('/worker/login',         otpLimiter, workerLogin);
-router.post('/worker/login/verify',  workerLoginVerify);
+router.post('/worker/register',      otpLimiter, validate(workerRegisterSchema), workerRegister);
+router.post('/worker/verify-otp',    validate(verifyOtpSchema), workerVerifyOTP);
+router.post('/worker/login',         otpLimiter, validate(loginSchema), workerLogin);
+router.post('/worker/login/verify',  validate(verifyOtpSchema), workerLoginVerify);
 
 // ── Employer ──
-router.post('/employer/register',     otpLimiter, employerRegister);
-router.post('/employer/verify-otp',   employerVerifyOTP);
-router.post('/employer/login',        otpLimiter, employerLogin);
-router.post('/employer/login/verify', employerLoginVerify);
+router.post('/employer/register',     otpLimiter, validate(employerRegisterSchema), employerRegister);
+router.post('/employer/verify-otp',   validate(verifyOtpSchema), employerVerifyOTP);
+router.post('/employer/login',        otpLimiter, validate(loginSchema), employerLogin);
+router.post('/employer/login/verify', validate(verifyOtpSchema), employerLoginVerify);
 
 // ── Admin ──
-router.post('/admin/login', adminLoginLimiter, adminLogin);
+router.post('/admin/login', adminLoginLimiter, validate(adminLoginSchema), adminLogin);
 
 // ── Shared ──
 router.get('/categories', getCategories);

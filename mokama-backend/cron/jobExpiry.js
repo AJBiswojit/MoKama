@@ -6,29 +6,49 @@ const { updateHonourScore } = require('../utils/honour');
 
 // Expire old job requests — previously an anonymous inline handler.
 // Behaviour is unchanged; it is named and exported so tests can exercise it.
+//
+// Task 2.1 (audit §12.2): the reopen is now conditional. The old code blindly
+// set the job to OPEN/worker:null based on the *request*, so a job that had
+// been accepted / cancelled / completed / reassigned since the request was
+// created could be incorrectly reset to OPEN. The job is now reopened only
+// while it is STILL in REQUEST_SENT for the very worker this request was sent
+// to — and the request is claimed EXPIRED atomically (still PENDING), so a
+// concurrent accept can never be clobbered nor double-penalise the worker.
 async function expireJobRequests() {
   try {
+    const now = new Date();
     const expiredRequests = await JobRequest.find({
       status: 'PENDING',
-      expiresAt: { $lt: new Date() }
+      expiresAt: { $lt: now }
     });
 
+    let expiredCount = 0;
     for (const request of expiredRequests) {
-      request.status = 'EXPIRED';
-      await request.save();
+      // Atomically mark the request EXPIRED only if it is still PENDING.
+      // If a concurrent accept/reject already processed it, skip entirely.
+      const claimed = await JobRequest.findOneAndUpdate(
+        { _id: request._id, status: 'PENDING' },
+        { $set: { status: 'EXPIRED' } },
+        { new: true }
+      );
+      if (!claimed) continue;
 
-      // Penalise worker for not responding
+      // Penalise worker for not responding (exactly once per claimed request)
       await updateHonourScore(request.worker, 'worker', 'NO_RESPONSE');
 
-      // Reopen the job
-      await Job.findByIdAndUpdate(request.job, {
-        status: JOB_STATUS.OPEN,
-        worker: null
-      });
+      // Reopen the job ONLY if it is still REQUEST_SENT for THIS worker.
+      // Any other state (ACCEPTED, CANCELLED, COMPLETED, reassigned…) is left
+      // untouched, so expiration can never resurrect or corrupt newer state.
+      await Job.findOneAndUpdate(
+        { _id: request.job, status: JOB_STATUS.REQUEST_SENT, worker: request.worker },
+        { $set: { status: JOB_STATUS.OPEN, worker: null } }
+      );
+
+      expiredCount++;
     }
 
-    if (expiredRequests.length > 0) {
-      console.log(`⏰ Expired ${expiredRequests.length} job request(s)`);
+    if (expiredCount > 0) {
+      console.log(`⏰ Expired ${expiredCount} job request(s)`);
     }
   } catch (err) {
     console.error('Cron error (job expiry):', err.message);

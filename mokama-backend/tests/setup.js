@@ -38,13 +38,10 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  // Pre-existing module-load seed timers (models/Category.js seedDefaults @3s,
-  // controllers/adminController.js seedAdmin @5s — the audit's deferred P1
-  // "setTimeout hacks") fire after a fast test file would otherwise have
-  // disconnected. Letting them complete while still connected keeps their
-  // post-suite rejections from polluting the next file's results.
-  await new Promise(r => setTimeout(r, 5500));
-
+  // The implicit module-load seed timers (models/Category.js seedDefaults @3s,
+  // controllers/adminController.js seedAdmin @5s) were removed in Phase 2 —
+  // seeding is now explicit and awaited from server.js only. No delayed DB
+  // write happens on import, so no settle-wait is needed here.
   if (mongoose.connection.readyState === 1) {
     await mongoose.connection.dropDatabase().catch(() => {});
   }
