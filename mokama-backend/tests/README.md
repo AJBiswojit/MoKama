@@ -51,6 +51,15 @@ Each test file gets a fresh database; no state leaks between files.
 | Search regex metacharacter input | `search.test.js` |
 | End-to-end worker / employer / admin regression flows | `regression.flows.test.js` |
 
+## CI
+
+The intended CI is a GitHub Actions job that runs `npm ci` + `npm test` (plus an
+informational `npm audit`) on push/PR. It was **not** pushed in Phase 2 because
+the repository's GitHub App token lacks the `workflows` permission needed to
+write `.github/workflows/` (the same limitation reported in Phase 1). The suite
+runs locally via `npm test`; a `workflows`-permission token (or a maintainer
+push) is required to add the CI file.
+
 ### Phase 2 (engineering foundations)
 
 | Area | File(s) |
